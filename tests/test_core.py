@@ -64,6 +64,32 @@ class ExtractExamples(unittest.TestCase):
         self.assertEqual(obs("user", "API の token は AB-1234 です。BOXP-10 は別件。"),
                          sorted([("秘密", "token", "", False), ("ID", "", "BOXP-10", False)]))
 
+    def test_e5b_value_on_the_line_after_a_secret_word_is_not_kept(self):
+        got = obs("user", "パスワード:\nAB-1234\nBOXP-10 は別件。")
+        self.assertEqual(got, sorted([("秘密", "パスワード", "", False), ("ID", "", "BOXP-10", False)]))
+        self.assertNotIn("AB-1234", repr(core.extract("user", "パスワード:\nAB-1234\nBOXP-10 は別件。", CFG)))
+
+    def test_e5b_secret_sentence_ending_with_colon(self):
+        for text in ("token は次のとおり:\nAB-1234", "token は次のとおり：\nAB-1234", '{"content": "token は次のとおり:\\nAB-1234"}'):
+            got = core.extract("tool", text, CFG)
+            self.assertEqual([(o.kind, o.label, o.value) for o in got], [("秘密", "token", "")])
+            self.assertNotIn("AB-1234", repr(got))
+
+    def test_e5b_line_after_a_secret_word_is_neither_explicit_nor_attached(self):
+        text = "覚えて。パスワード:\n合言葉は ZZ-9999\nBOXP-11 を承認。"
+        self.assertEqual(obs("user", text), sorted([
+            ("明示", "明示", "覚えて", False), ("秘密", "パスワード", "", False),
+            ("ID", "", "BOXP-11", True), ("明示", "決定", "BOXP-11 を承認", False)]))
+        self.assertNotIn("ZZ-9999", repr(core.extract("user", text, CFG)))
+
+    def test_e5b_value_on_the_next_line_reaches_neither_the_file_nor_the_block(self):
+        store = core.Store(sqlite3.connect(":memory:"), CFG)
+        store.scan("c1", [msg("u1", "user", "パスワード:\nAB-1234", 1.0), msg("u2", "tool", "token は次のとおり:\nCD-5678", 2.0)])
+        self.assertNotIn("AB-1234", "\n".join(store.conn.iterdump()))
+        self.assertNotIn("CD-5678", "\n".join(store.conn.iterdump()))
+        self.assertNotIn("AB-1234", store.render("c1"))
+        self.assertNotIn("CD-5678", store.render("c1"))
+
     def test_e7_filler_has_nothing(self):
         self.assertEqual(obs("user", "ターン7 の連絡です。今日の家のこと。洗濯は終わっていて、夕飯は鍋にするつもり。 確認番号は K-007。"), [])
 
@@ -403,6 +429,11 @@ class RecallExamples(unittest.TestCase):
     def test_r5_tokens_before_the_secret_word_are_masked(self):
         self.assertEqual(core.mask_secrets("hunter2 is the password", CFG), "******* ** *** password")
         self.assertEqual(core.mask_secrets("The Password is Hunter", CFG), "*** Password ** ******")
+
+    def test_r5_value_after_a_secret_sentence_ending_with_colon_is_masked(self):
+        m = core.mask_secrets("パスワードは次のとおり:\nhunter\nRX-55731 は別", CFG)
+        self.assertNotIn("hunter", m)
+        self.assertIn("RX-55731 は別", m)
 
     def test_r5_value_on_the_next_line_is_masked(self):
         m = core.mask_secrets("パスワード:\nhunter\nRX-55731 は別", CFG)

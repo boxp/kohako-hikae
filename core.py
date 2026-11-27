@@ -192,6 +192,29 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
 
 
+def _first_secret(s: str, cfg: "Config"):
+    first = None
+    for w in cfg.secret_words:
+        m = re.search(re.escape(w), s, re.I)
+        if m and (first is None or m.start() < first.start()):
+            first = m
+    return first
+
+
+def _value_on_next_line(s: str, cfg: "Config") -> bool:
+    """規則 E5b・R5 (c): 秘密の語の文が、値を次の行に送る形か。
+
+    語の後ろに文字が無いまま終わる（「パスワード:」）か、`:`・`：` で終わる（「パスワードは次のとおり:」）。"""
+    first = _first_secret(s, cfg)
+    if first is None:
+        return False
+    tail = s[first.end():]
+    return not any(c.isalnum() for c in tail) or tail.rstrip().endswith((":", "："))
+
+
+_CARRIED = "\0次の行"  # 規則 E5b: 前の文の秘密の値とみなす文の印（秘密の語ではない）
+
+
 def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
     """規則 E1〜E7: 1 件の発言から控えを抜き出す。"""
     text = strip_own_block(flatten(role, content))
@@ -203,9 +226,13 @@ def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
     seen_ids: dict[str, Obs] = {}
     seen_secret: set[str] = set()
     flags = []
+    carry = False
     for s in sents:
         low = s.lower()
         secret = _has(low, cfg.secret_words)
+        if carry and not secret:
+            secret = _CARRIED  # 規則 E5b: この文からは何も取らない
+        carry = bool(secret) and secret is not _CARRIED and _value_on_next_line(s, cfg)
         ids = [] if secret else [(m.group(0), _hint(s, m.start(), m.end(), cfg)) for r in id_res for m in r.finditer(s)]
         decision = bool(role == "user" and not secret and _has(low, cfg.decision_words) and ids)
         explicit = bool(role == "user" and not secret and _has(low, cfg.explicit_words))
@@ -240,7 +267,7 @@ def mask_secrets(text: str, cfg: Config) -> str:
     """規則 R5・V3: 秘密の語を含む文を伏せる（byte の長さは変えない）。
 
     最初の秘密の語より後ろは空白以外をすべて *、前は英数字の並びを * にする。
-    秘密の語の後ろに文字が無いまま文が終わる時は、次の 1 文も丸ごと伏せる。"""
+    秘密の語の後ろに文字が無いまま文が終わる時と、その文が `:`・`：` で終わる時は、次の 1 文も丸ごと伏せる。"""
     out = []
     pos = 0
     carry = False
@@ -266,17 +293,12 @@ def _stars(s: str) -> str:
 
 def _mask_sentence(s: str, cfg: Config) -> tuple:
     """(伏せた文, 秘密の語の後ろに値らしい文字が無かったか) を返す。"""
-    first = None
-    for w in cfg.secret_words:
-        m = re.search(re.escape(w), s, re.I)
-        if m and (first is None or m.start() < first.start()):
-            first = m
+    first = _first_secret(s, cfg)
     if first is None:
         return s, False
     head = _MASK_TOKEN.sub(lambda m: "*" * len(m.group(0)), s[:first.start()])
     tail = s[first.end():]
-    dangling = not any(c.isalnum() for c in tail)
-    return head + first.group(0) + _stars(tail), dangling
+    return head + first.group(0) + _stars(tail), _value_on_next_line(s, cfg)
 
 
 # ---------------------------------------------------------------- 保存
