@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
@@ -21,7 +22,6 @@ BLOCK_CLOSE = "[控えここまで]"
 _BLOCK_RE = re.compile(r"\[控え（.*?" + re.escape(BLOCK_CLOSE), re.S)
 SUMMARY_PREFIX = "[CONTEXT COMPACTION"
 _SENTENCE_END = re.compile(r"[。！？\n]+")
-_MASK_TOKEN = re.compile(r"[0-9A-Za-z_][0-9A-Za-z_\-]*")
 
 
 @dataclass(frozen=True)
@@ -192,59 +192,38 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
 
 
-def _first_secret(s: str, cfg: "Config"):
-    first = None
-    for w in cfg.secret_words:
-        m = re.search(re.escape(w), s, re.I)
-        if m and (first is None or m.start() < first.start()):
-            first = m
-    return first
+def _norm(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).lower()
 
 
-def _value_on_next_line(s: str, cfg: "Config") -> bool:
-    """規則 E5b・R5 (c): 秘密の語の文が、値を次の行に送る形か。
-
-    語の後ろに文字が無いまま終わる（「パスワード:」）か、`:`・`：` で終わる（「パスワードは次のとおり:」）。"""
-    first = _first_secret(s, cfg)
-    if first is None:
-        return False
-    tail = s[first.end():]
-    return not any(c.isalnum() for c in tail) or tail.rstrip().endswith((":", "："))
-
-
-_CARRIED = "\0次の行"  # 規則 E5b: 前の文の秘密の値とみなす文の印（秘密の語ではない）
+def secret_words_in(text: str, cfg: "Config") -> list:
+    """規則 E5・R5: 発言の全文に出てくる秘密の語（設定の順）。英字の大小と全角・半角は区別しない。"""
+    norm = _norm(text)
+    return [w for w in cfg.secret_words if _norm(w) in norm]
 
 
 def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
     """規則 E1〜E7: 1 件の発言から控えを抜き出す。"""
     text = strip_own_block(flatten(role, content))
+    # 規則 E5: 秘密の語を 1 つでも含む発言からは、値を一切取らない（値の書かれ方を形で当てない）
+    words = secret_words_in(text, cfg)
+    if words:
+        return [Obs("秘密", w, "", seq=0) for w in words]
     if role == "tool" and len(text) > 2 * cfg.tool_scan_chars:
         text = text[: cfg.tool_scan_chars] + "\n" + text[-cfg.tool_scan_chars:]
     sents = _sentences(text)
     id_res = [re.compile(p) for p in cfg.id_patterns]
     out: list[Obs] = []
     seen_ids: dict[str, Obs] = {}
-    seen_secret: set[str] = set()
     flags = []
-    carry = False
     for s in sents:
         low = s.lower()
-        secret = _has(low, cfg.secret_words)
-        if carry and not secret:
-            secret = _CARRIED  # 規則 E5b: この文からは何も取らない
-        carry = bool(secret) and secret is not _CARRIED and _value_on_next_line(s, cfg)
-        ids = [] if secret else [(m.group(0), _hint(s, m.start(), m.end(), cfg)) for r in id_res for m in r.finditer(s)]
-        decision = bool(role == "user" and not secret and _has(low, cfg.decision_words) and ids)
-        explicit = bool(role == "user" and not secret and _has(low, cfg.explicit_words))
-        flags.append((secret, ids, decision, explicit))
+        ids = [(m.group(0), _hint(s, m.start(), m.end(), cfg)) for r in id_res for m in r.finditer(s)]
+        decision = bool(role == "user" and _has(low, cfg.decision_words) and ids)
+        explicit = bool(role == "user" and _has(low, cfg.explicit_words))
+        flags.append((ids, decision, explicit))
     for i, s in enumerate(sents):
-        secret, ids, decision, explicit = flags[i]
-        if secret:
-            for w in cfg.secret_words:
-                if w.lower() in s.lower() and w not in seen_secret:
-                    seen_secret.add(w)
-                    out.append(Obs("秘密", w, "", seq=i))
-            continue
+        ids, decision, explicit = flags[i]
         for v, hint in ids:
             if v in seen_ids:
                 seen_ids[v].decided = seen_ids[v].decided or decision
@@ -253,9 +232,9 @@ def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
                 out.append(seen_ids[v])
         if explicit or decision:
             value = s
-            if i + 1 < len(sents):  # 規則 E3: 次の 1 文も付ける（条件や新しい値が続くことが多い）
-                nsecret, _nids, ndecision, nexplicit = flags[i + 1]
-                if not nsecret and not ndecision and not nexplicit:
+            if i + 1 < len(sents):  # 規則 E3b: 次の 1 文も付ける（条件や新しい値が続くことが多い）
+                _nids, ndecision, nexplicit = flags[i + 1]
+                if not ndecision and not nexplicit:
                     joined = s + "。" + sents[i + 1]
                     if len(joined.encode("utf-8")) <= cfg.max_value_bytes:
                         value = joined
@@ -264,41 +243,12 @@ def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
 
 
 def mask_secrets(text: str, cfg: Config) -> str:
-    """規則 R5・V3: 秘密の語を含む文を伏せる（byte の長さは変えない）。
-
-    最初の秘密の語より後ろは空白以外をすべて *、前は英数字の並びを * にする。
-    秘密の語の後ろに文字が無いまま文が終わる時と、その文が `:`・`：` で終わる時は、次の 1 文も丸ごと伏せる。"""
-    out = []
-    pos = 0
-    carry = False
-    for m in list(_SENTENCE_END.finditer(text)) + [None]:
-        seg = text[pos:m.start()] if m else text[pos:]
-        if carry and seg.strip():
-            out.append(_stars(seg))
-            carry = False
-        else:
-            masked, dangling = _mask_sentence(seg, cfg)
-            out.append(masked)
-            carry = carry or dangling
-        if m is None:
-            break
-        out.append(m.group(0))
-        pos = m.end()
-    return "".join(out)
-
-
-def _stars(s: str) -> str:
-    return "".join(c if c.isspace() else "*" * len(c.encode("utf-8")) for c in s)
-
-
-def _mask_sentence(s: str, cfg: Config) -> tuple:
-    """(伏せた文, 秘密の語の後ろに値らしい文字が無かったか) を返す。"""
-    first = _first_secret(s, cfg)
-    if first is None:
-        return s, False
-    head = _MASK_TOKEN.sub(lambda m: "*" * len(m.group(0)), s[:first.start()])
-    tail = s[first.end():]
-    return head + first.group(0) + _stars(tail), _value_on_next_line(s, cfg)
+    """規則 R5: 秘密の語を 1 つでも含む発言は、本文を返さず 1 行の断り書きにする。含まなければそのまま。"""
+    words = secret_words_in(text, cfg)
+    if not words:
+        return text
+    return ("［伏せ: 秘密の語" + "、".join(f"「{w}」" for w in words)
+            + f"を含む発言のため、本文（{len(text.encode('utf-8'))} byte）は返さない］")
 
 
 # ---------------------------------------------------------------- 保存
@@ -616,9 +566,12 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     picked = sorted(full or scored, key=lambda s: (-s[0], -s[1], -s[2]))
     results = []
     for _hit, _share, _idx, ln, raw, at in picked[:limit]:
-        shown = _shown(raw.decode("utf-8"), cfg).encode("utf-8")
+        text = raw.decode("utf-8")
+        shown = _shown(text, cfg)
+        # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
+        snippet = shown if shown != text else _snippet(raw, raw, at, cfg)
         results.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
-                        "snippet": _snippet(raw, shown, at, cfg)})
+                        "snippet": snippet})
     out = {"query": query, "total": len(picked), "partial": partial, "results": results}
     if partial:
         out["note"] = "すべての語を含む発言は無い。一部の語だけ一致した発言を返した"
