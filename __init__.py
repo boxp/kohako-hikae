@@ -1,0 +1,201 @@
+"""kohako-hikae（控えと戻り道）: Hermes の一般 plugin。
+
+Hermes とつなぐ所だけをここに置く。中身は core.py。仕様は vault `Projects/kohako-hikae/spec.md`。
+使う口は公開されたものだけ: hook 3 つ（post_llm_call / post_compaction / pre_llm_call）、道具 1 つ（recall）、
+plugin の保存場所（plugin_data_dir）、保管の読み取り専用の口（open_persistence_reader）、伏せ処理（ctx.redact_text）。
+どの hook も例外を外へ出さない。壊れても、標準の圧縮だけの Hermes と同じ動きに戻る。
+"""
+from __future__ import annotations
+
+import json
+import logging
+from contextlib import contextmanager
+from typing import Any, Optional
+
+from . import core
+
+logger = logging.getLogger("kohako_hikae")
+PLUGIN = "kohako-hikae"
+TOOLSET = "kohako-hikae"
+
+RECALL_SCHEMA = {
+    "name": "recall",
+    "description": (
+        "今の会話の原文を読み返す（要約で畳まれた発言と道具の結果も含む）。番号・合言葉・日時・担当者などの細部が"
+        "文脈に見当たらない時に使う。query=探す語（空白区切りはすべて含む発言。日本語・数字は部分一致）で発言を探し、"
+        "ref=結果の ref でその発言と前後の原文を開く。ほかの会話は探さない。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "探す語。例: 受付番号 / RX-55731 / 合言葉"},
+            "ref": {"type": "string", "description": "開く発言の ref（query の結果か、控えにある値で探した結果）"},
+            "roles": {"type": "string", "description": "任意。user,assistant,tool のうち探す役割（カンマ区切り）。既定はすべて"},
+            "limit": {"type": "integer", "description": "任意。query の結果の件数（既定 5、最大 10）"},
+            "around": {"type": "integer", "description": "任意。ref の前後に付ける発言の数（0〜3）"},
+            "page": {"type": "integer", "description": "任意。ref の原文が長い時のページ（1 から）"},
+        },
+        "required": [],
+    },
+}
+
+
+@contextmanager
+def _open_store(cfg: core.Config):
+    from plugins.plugin_storage import plugin_data_dir
+    conn = core.open_db(str(plugin_data_dir(PLUGIN) / "hikae.db"))
+    try:
+        yield core.Store(conn, cfg)
+    finally:
+        conn.close()
+
+
+def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
+    """標準の保管を読み取り専用で読む（作らない・直さない・書かない）。畳まれた行と古い版の行も含む。"""
+    from hermes_constants import get_hermes_home
+    from persistence_assembly import open_persistence_reader
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    with open_persistence_reader(get_hermes_home()) as reader:
+        if limit is None:
+            request = TranscriptRead(view=TranscriptView.ALL, include_lineage=True)
+        else:
+            request = TranscriptRead(view=TranscriptView.ALL, limit=limit, latest=True)
+        return list(reader.messages.read_transcript(session_id, request))
+
+
+def _lines_for_recall(session_id: str) -> list:
+    """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。"""
+    rows = _read_rows(session_id)
+    best: dict[str, tuple] = {}
+    order: list[str] = []
+    turn_done_after: dict[str, bool] = {}
+    last_user: Optional[str] = None
+    for r in rows:
+        uid = r.message_uid
+        if not uid or r.role not in ("user", "assistant", "tool") or r.compressed_summary:
+            continue
+        text = core.flatten(r.role, r.content)
+        if isinstance(text, str) and text.lstrip().startswith(core.SUMMARY_PREFIX):
+            continue
+        if uid not in best:
+            order.append(uid)
+            best[uid] = (r, text)
+        elif len(text) > len(best[uid][1]):
+            best[uid] = (best[uid][0], text)
+    order.sort(key=lambda u: (best[u][0].timestamp or 0.0))
+    lines = []
+    for uid in order:
+        r, text = best[uid]
+        if r.role == "user":
+            last_user = uid
+        elif r.role == "assistant" and last_user and text.strip() and not r.tool_calls:
+            turn_done_after[last_user] = True
+        if text.strip():
+            lines.append(core.Line(uid, r.role, r.tool_name or "", float(r.timestamp or 0.0), text))
+    # 今のターン（最後の本人の発言から後ろ）は探さない。文脈にそのままあるため。
+    if last_user and not turn_done_after.get(last_user):
+        cut = next(i for i, ln in enumerate(lines) if ln.uid == last_user)
+        lines = lines[:cut]
+    return lines
+
+
+def _rows_as_history(rows: list) -> list:
+    return [{"message_uid": r.message_uid, "role": r.role, "content": r.content, "timestamp": r.timestamp,
+             "_compressed_summary": r.compressed_summary} for r in rows]
+
+
+def register(ctx: Any) -> None:
+    cfg = core.Config.from_mapping(ctx.get_config)
+
+    def post_llm_call(session_id: str = "", conversation_history: Optional[list] = None, **_kw: Any) -> None:
+        try:
+            if not session_id:
+                return
+            with _open_store(cfg) as store:
+                conv = store.conversation_of(session_id)
+                store.scan(conv, conversation_history or [])
+                try:  # ターンの途中の圧縮で履歴から外れた発言も、保管から拾う
+                    store.scan(conv, _rows_as_history(_read_rows(session_id, limit=cfg.scan_tail)))
+                except Exception:
+                    logger.debug("kohako-hikae: store tail scan skipped", exc_info=True)
+        except Exception:
+            logger.warning("kohako-hikae: post_llm_call skipped", exc_info=True)
+
+    def post_compaction(session_id: str = "", old_session_id: str = "", kind: str = "", **_kw: Any) -> None:
+        try:
+            if not session_id or kind not in cfg.inject_kinds:
+                return
+            with _open_store(cfg) as store:
+                if old_session_id:
+                    store.alias(session_id, old_session_id)
+                store.mark(store.conversation_of(session_id))
+        except Exception:
+            logger.warning("kohako-hikae: post_compaction skipped", exc_info=True)
+
+    def pre_llm_call(session_id: str = "", conversation_history: Optional[list] = None, **_kw: Any):
+        try:
+            if not session_id:
+                return None
+            with _open_store(cfg) as store:
+                conv = store.conversation_of(session_id)
+                store.scan(conv, conversation_history or [])
+                text = store.take_injection(conv)
+            return {"context": text} if text else None
+        except Exception:
+            logger.warning("kohako-hikae: pre_llm_call skipped", exc_info=True)
+            return None
+
+    def recall(args: dict, session_id: str = "", **_kw: Any) -> str:
+        try:
+            args = args or {}
+            if not session_id:
+                return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
+            try:
+                lines = _lines_for_recall(session_id)
+            except Exception:
+                logger.warning("kohako-hikae: store not readable", exc_info=True)
+                return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)
+            if args.get("ref"):
+                out = core.open_ref(lines, str(args["ref"]), cfg, around=_int(args.get("around"), 0), page=_int(args.get("page"), 1))
+            else:
+                roles = [r.strip() for r in str(args.get("roles") or "").split(",") if r.strip()] or None
+                out = core.search(lines, str(args.get("query") or ""), cfg, roles=roles, limit=_int(args.get("limit"), 0) or None)
+            text = json.dumps(out, ensure_ascii=False)
+            if cfg.recall_redact:
+                try:
+                    text = ctx.redact_text(text)
+                except Exception:
+                    logger.debug("kohako-hikae: redact_text unavailable", exc_info=True)
+            return text
+        except Exception:
+            logger.warning("kohako-hikae: recall failed", exc_info=True)
+            return json.dumps({"error": "recall が失敗した。会話は続けられる"}, ensure_ascii=False)
+
+    ctx.register_hook("post_llm_call", post_llm_call)
+    ctx.register_hook("post_compaction", post_compaction)
+    ctx.register_hook("pre_llm_call", pre_llm_call)
+    ctx.register_tool("recall", TOOLSET, RECALL_SCHEMA, recall,
+                      description="今の会話の原文（畳まれた発言と道具の結果を含む）を探して開く")
+    logger.info("kohako-hikae: ready (%s)", _self_check())
+
+
+def _int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _self_check() -> str:
+    """頼っている口があるかを起動時に 1 行で記録する（Hermes の版上げで口が変わった時に気付くため）。"""
+    found = []
+    for label, probe in (("reader", "persistence_assembly:open_persistence_reader"),
+                         ("transcript", "persistence.conversation.messages:TranscriptRead"),
+                         ("storage", "plugins.plugin_storage:plugin_data_dir")):
+        module, name = probe.split(":")
+        try:
+            ok = hasattr(__import__(module, fromlist=[name]), name)
+        except Exception:
+            ok = False
+        found.append(f"{label}={'ok' if ok else 'MISSING'}")
+    return " ".join(found)
