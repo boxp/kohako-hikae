@@ -81,7 +81,9 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None) -> lis
         if isinstance(text, str) and text.lstrip().startswith(core.SUMMARY_PREFIX):
             continue
         context = core.context_of(r, calls)
-        found = [core.ORPHAN] if context is None else core.secret_words_of(r.content, cfg, context)
+        found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context)
+        if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
+            found = found + [core.ORPHAN]
         secret.setdefault(uid, [])
         secret[uid] += [w for w in found if w not in secret[uid]]
         if uid not in best:

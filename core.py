@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+import html
 import json
+import math
 import os
 import re
 import sqlite3
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
@@ -42,6 +45,8 @@ class Config:
     hint_min_bytes: int = 6
     max_rows_per_conversation: int = 2000
     max_rows_total: int = 4000
+    max_obs_per_conversation: int = 6000  # 発言ごとの記録（規則 S5）
+    max_obs_total: int = 12000
     id_line_reserve_bytes: int = 512
     recall_limit: int = 5
     recall_max_limit: int = 10
@@ -75,6 +80,8 @@ class Config:
                             re.compile(p)
                     except re.error:
                         continue
+                if name == "secret_words":  # 既定の語に足す（設定で既定の語が外れないように）
+                    raw = list(default) + [w for w in raw if w not in default]
                 values[name] = tuple(raw)
         return Config(**values)
 
@@ -114,7 +121,9 @@ class Line:
     secret: tuple = ()  # 規則 E5a: 本文の文面の外（キー・道具の名前・呼び出し・ほかの版）で見つかった秘密の語
 
 
-ORPHAN = "\x00呼び出し不明"  # Line.secret に入れる目印: 呼び出しが見つからない道具の結果（規則 E5a の 5）
+ORPHAN = "\x00呼び出し不明"  # Line.secret に入れる目印: 呼び出しを確かめられない道具の結果（規則 E5a の 5）
+UNREADABLE = "\x01読めない形"  # 秘密の語の代わりに入る目印: 最後まで読めなかった発言（規則 E5a の 2）。秘密と同じに扱う
+_MARKERS = (ORPHAN, UNREADABLE)
 
 
 # ---------------------------------------------------------------- 発言の文
@@ -154,26 +163,46 @@ def flatten(role: str, content: Any) -> str:
     return content
 
 
+def clean_text(text: str) -> str:
+    """字として保存できない符号（片方だけのサロゲート）を ? に置き換える（規則 S7）。"""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def strip_own_block(text: str) -> str:
     return _BLOCK_RE.sub("", text)
 
 
+SECRET_LINE_HEAD = "秘密: "
+SECRET_LINE_TAIL = "の記載あり（値は控えていない。場所は recall で開ける）"
+_SECRET_LINE_RE = re.compile("^" + re.escape(SECRET_LINE_HEAD) + r"(?:「[^」\n]*」、?)+" + re.escape(SECRET_LINE_TAIL) + "$", re.M)
+
+
+def _without_own_secret_line(text: str) -> str:
+    """規則 E5: 秘密の語を探す時に除くのは、自分が添えた塊の中の「秘密: 「語」の記載あり…」の行だけ。
+    塊を丸ごと除くと、塊に見せかけた文面の中の語を見落とす。"""
+    return _BLOCK_RE.sub(lambda m: _SECRET_LINE_RE.sub("", m.group(0)), text)
+
+
 def _cut_bytes(s: str, limit: int) -> str:
-    b = s.encode("utf-8")
+    b = s.encode("utf-8", "replace")
     if len(b) <= limit:
         return s
     return b[: max(0, limit - 3)].decode("utf-8", "ignore") + "…"
 
 
 def _tail_bytes(s: str, limit: int) -> str:
-    b = s.encode("utf-8")
+    b = s.encode("utf-8", "replace")
     if len(b) <= limit:
         return s
     return "…" + b[len(b) - limit:].decode("utf-8", "ignore")
 
 
 def _head_bytes(s: str, limit: int) -> str:
-    b = s.encode("utf-8")
+    b = s.encode("utf-8", "replace")
     if len(b) <= limit:
         return s
     return b[:limit].decode("utf-8", "ignore") + "…"
@@ -197,7 +226,34 @@ def _sentences(text: str) -> list[str]:
 
 
 def _norm(s: str) -> str:
-    return unicodedata.normalize("NFKC", s).lower()
+    """比べる前の形: 全角・半角と英字の大小をそろえ、目に見えない字（幅の無い空白、字に重ねる記号）を捨てる（規則 E5a の 6）。"""
+    s = unicodedata.normalize("NFKC", s)
+    return "".join(c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me")).lower()
+
+
+# 逆斜線の並びの先頭からだけ始める（長い並びで、始める位置ごとに読み直して遅くならないように）
+_ESC_RE = re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))")
+_SPELLING_ROUNDS = 8
+
+
+def _esc_char(m: "re.Match") -> str:
+    code = int(m.group(1) or m.group(2) or m.group(3), 16)
+    return chr(code) if code <= 0x10FFFF else m.group(0)
+
+
+def _spellings(text: str) -> list:
+    """規則 E5a の 7: 字を別の書き方にしたもの（\\uXXXX・\\xXX・%XX・&#…;）を元の字に戻した文面。
+    JSON として読めるかどうかに頼らない。何重に書かれていても戻す。戻し切れない時は例外（呼んだ側が「読めない形」にする）。"""
+    out = [text]
+    if not any(c in text for c in "\\%&"):
+        return out
+    for _ in range(_SPELLING_ROUNDS):
+        cur = out[-1]
+        nxt = html.unescape(urllib.parse.unquote(_ESC_RE.sub(_esc_char, cur), errors="replace"))
+        if nxt == cur:
+            return out
+        out.append(nxt)
+    raise ValueError("too many layers of escaping")
 
 
 def secret_words_in(text: str, cfg: "Config") -> list:
@@ -206,38 +262,40 @@ def secret_words_in(text: str, cfg: "Config") -> list:
     return [w for w in cfg.secret_words if _norm(w) in norm]
 
 
-_DECODE_DEPTH = 4
-
-
-def _everything(x: Any, depth: int, out: list) -> None:
-    """規則 E5a: 値が持つ文字を全部 out に足す（辞書のキーも。JSON として読める文字列は中も）。"""
+def _everything(x: Any, out: list) -> None:
+    """規則 E5a: 値が持つ文字を全部 out に足す（辞書のキーも。JSON として読める文字列は中も。段数の上限は無い）。"""
     if isinstance(x, str):
-        out.append(strip_own_block(x))
+        out.extend(_spellings(_without_own_secret_line(x)))
         head = x.lstrip()[:1]
-        if head and head in "{[" and depth < _DECODE_DEPTH:
+        if head and head in "{[\"":
             try:
                 data = json.loads(x)
-            except Exception:
+            except ValueError:
                 return
-            _everything(data, depth + 1, out)
+            if data != x:
+                _everything(data, out)
     elif isinstance(x, dict):
         for k, v in x.items():
-            _everything(k, depth, out)
-            _everything(v, depth, out)
+            _everything(k, out)
+            _everything(v, out)
     elif isinstance(x, (list, tuple, set, frozenset)):
         for v in x:
-            _everything(v, depth, out)
+            _everything(v, out)
     elif x is not None and not isinstance(x, (bool, int, float)):
-        _everything(vars(x) if hasattr(x, "__dict__") else repr(x), depth, out)  # 知らない形は、探す範囲に入れる側へ倒す
+        _everything(vars(x) if hasattr(x, "__dict__") else repr(x), out)  # 知らない形は、探す範囲に入れる側へ倒す
 
 
 def secret_words_of(content: Any, cfg: "Config", context: Iterable = ()) -> list:
     """規則 E5a: 発言の全体（本文の生の形・JSON のキーと中の文字列・context）に出てくる秘密の語。
-    context は、道具の名前・その発言の道具の呼び出し・その結果を生んだ呼び出し。"""
+    context は、道具の名前・その発言の道具の呼び出し・その結果を生んだ呼び出し。
+    最後まで読めなかった時（入れ子が深すぎるなど）は [UNREADABLE]: 確かめられないものは秘密と同じに扱う。"""
     out: list = []
-    _everything(content, 0, out)
-    _everything(list(context), 0, out)
-    return secret_words_in("\n".join(out), cfg)
+    try:
+        _everything(content, out)
+        _everything(list(context), out)
+        return secret_words_in("\n".join(out), cfg)
+    except Exception:
+        return [UNREADABLE]
 
 
 def _field(m: Any, name: str) -> Any:
@@ -245,33 +303,47 @@ def _field(m: Any, name: str) -> Any:
 
 
 def call_index(messages: Iterable) -> dict:
-    """道具の呼び出しの ID → その呼び出し（名前と引数を含む元の形）。"""
+    """道具の呼び出しの ID → その ID を持つ呼び出しの全部（名前と引数を含む元の形）。
+    同じ ID が 2 回以上使われていたら、どれがその結果を生んだか決められないので、全部を返す。"""
     calls: dict = {}
     for m in messages or ():
-        for c in (_field(m, "tool_calls") or ()):
+        raw = _field(m, "tool_calls") or ()
+        if isinstance(raw, str):  # 文字列のまま保存されている時
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = ()
+        for c in (raw if isinstance(raw, (list, tuple)) else ()):
             for key in ("id", "call_id"):
                 cid = _field(c, key)
                 if isinstance(cid, str) and cid:
-                    calls.setdefault(cid, c)
+                    found = calls.setdefault(cid, [])
+                    if not any(c is x or c == x for x in found):  # 同じ発言の別の版にある同じ呼び出しは 1 つに数える
+                        found.append(c)
     return calls
+
+
+def own_context(m: Any) -> tuple:
+    """規則 E5a の 3・4: 発言そのものが持つ、本文のほかに秘密の語を探すもの（道具の名前、その発言の道具の呼び出し）。"""
+    return (_field(m, "name"), _field(m, "tool_name"), _field(m, "tool_calls"))
 
 
 def context_of(m: Any, calls: dict) -> Optional[tuple]:
     """規則 E5a の 3〜5: 本文のほかに、秘密の語を探すもの。
-    呼び出しの ID があるのに呼び出しが見つからない道具の結果は None（全体が見えないので、何も取らない・返さない）。"""
-    ctx = [_field(m, "name"), _field(m, "tool_name"), _field(m, "tool_calls")]
-    if _field(m, "role") == "tool":
-        cid = _field(m, "tool_call_id")
-        if cid:
-            if cid not in calls:
-                return None
-            ctx.append(calls[cid])
-    return tuple(ctx)
+    呼び出しを確かめられない道具の結果（呼び出しの ID が無い・その ID の呼び出しが見つからない）は None。
+    None の発言からは何も取らない・recall で返さない（語があれば印だけ付ける。own_context で探す）。"""
+    ctx = own_context(m)
+    if _field(m, "role") != "tool":
+        return ctx
+    cid = _field(m, "tool_call_id")
+    if not isinstance(cid, str) or not cid or not calls.get(cid):
+        return None
+    return ctx + (calls[cid],)
 
 
 def extract(role: str, content: Any, cfg: Config, context: Iterable = ()) -> list[Obs]:
     """規則 E1〜E7: 1 件の発言から控えを抜き出す。context は規則 E5a の 3〜5（context_of の結果）。"""
-    text = strip_own_block(flatten(role, content))
+    text = clean_text(strip_own_block(flatten(role, content)))
     # 規則 E5: 秘密の語を 1 つでも含む発言からは、値を一切取らない（値の書かれ方を形で当てない）
     # 規則 E5a: 語は、抜き出し用の文面ではなく、発言の全体で探す
     words = secret_words_of(content, cfg, context)
@@ -304,42 +376,58 @@ def extract(role: str, content: Any, cfg: Config, context: Iterable = ()) -> lis
                 _nids, ndecision, nexplicit = flags[i + 1]
                 if not ndecision and not nexplicit:
                     joined = s + "。" + sents[i + 1]
-                    if len(joined.encode("utf-8")) <= cfg.max_value_bytes:
+                    if len(joined.encode("utf-8", "replace")) <= cfg.max_value_bytes:
                         value = joined
             out.append(Obs("明示", "明示" if explicit else "決定", _cut_bytes(value, cfg.max_value_bytes), seq=i))
     return out
 
 
-def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
-    """規則 R5: 秘密の語を 1 つでも含む発言は、本文を返さず 1 行の断り書きにする。含まなければそのまま。
-    found は、本文の文面の外で見つかった語（Line.secret）。"""
-    found = tuple(found)
-    size = len(text.encode("utf-8"))
-    if ORPHAN in found:
-        return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
+def secret_marks(text: str, cfg: Config, found: Iterable = ()) -> list:
+    """規則 R5: この発言を伏せる理由（秘密の語と目印）。空なら伏せない。found は本文の文面の外で見つかったもの（Line.secret）。"""
     here = set(secret_words_in(text, cfg)) | set(found)
-    words = [w for w in cfg.secret_words if w in here] + sorted(here - set(cfg.secret_words))
-    if not words:
+    return [w for w in cfg.secret_words if w in here] + sorted(here - set(cfg.secret_words))
+
+
+def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
+    """規則 R5: 秘密の語を 1 つでも含む発言は、本文を返さず 1 行の断り書きにする。含まなければそのまま。"""
+    marks = secret_marks(text, cfg, found)
+    if not marks:
         return text
-    return ("［伏せ: 秘密の語" + "、".join(f"「{w}」" for w in words)
-            + f"を含む発言のため、本文（{size} byte）は返さない］")
+    size = len(text.encode("utf-8", "replace"))
+    words = [w for w in marks if w not in _MARKERS]
+    if words:
+        return ("［伏せ: 秘密の語" + "、".join(f"「{w}」" for w in words)
+                + f"を含む発言のため、本文（{size} byte）は返さない］")
+    if UNREADABLE in marks:
+        return f"［伏せ: 最後まで読めない形の発言のため、本文（{size} byte）は返さない］"
+    return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
 
 
 # ---------------------------------------------------------------- 保存
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS hikae(
-  conversation_id TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, value TEXT NOT NULL,
-  first_uid TEXT NOT NULL, first_ts REAL NOT NULL, last_uid TEXT NOT NULL, last_ts REAL NOT NULL,
-  decided INTEGER NOT NULL, seq INTEGER NOT NULL, hint TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY(conversation_id, kind, label, value)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS obs(
+  conversation_id TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, value TEXT NOT NULL, uid TEXT NOT NULL,
+  ts REAL NOT NULL, has_ts INTEGER NOT NULL, decided INTEGER NOT NULL, seq INTEGER NOT NULL, hint TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(conversation_id, kind, label, value, uid)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS obs_by_uid ON obs(uid);
+CREATE TABLE IF NOT EXISTS taint(
+  conversation_id TEXT NOT NULL, uid TEXT NOT NULL, word TEXT NOT NULL, ts REAL NOT NULL,
+  PRIMARY KEY(conversation_id, uid, word)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS taint_uid ON taint(uid);
 CREATE TABLE IF NOT EXISTS mark(
   conversation_id TEXT PRIMARY KEY, pending INTEGER NOT NULL, compactions INTEGER NOT NULL, injections INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS alias(session_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS hikae AS
+  SELECT DISTINCT conversation_id, kind, label, value FROM obs
+  UNION ALL SELECT DISTINCT conversation_id, '秘密', word, '' FROM taint WHERE unicode(word) > 1;
 """
+# obs   = 「どの発言から、どの値を取ったか」。控えの行（hikae）は保存しない。印の無い発言の obs を値ごとにまとめて作る。
+# taint = 秘密の印（規則 S6）。発言ごと。付いたら消さない。印を付ける時、その発言の obs は全部消す。
+#         印は発言の ID（uid）だけで引く。conversation_id は「どの会話の添える文に記載ありと書くか」のためだけ。
 
-
-SCHEMA_VERSION = 2  # 表の形を変えたら上げる。違う版のファイルは空から作り直す（控えは近道なので失ってよい）
+SCHEMA_VERSION = 3  # 表の形を変えたら上げる。違う版のファイルは空から作り直す（控えは近道なので失ってよい）。
+# 注意: 作り直すと秘密の印も消える。次に形を変える時は、taint を引き継ぐこと。
 
 
 _BROKEN_CODES = (getattr(sqlite3, "SQLITE_CORRUPT", 11), getattr(sqlite3, "SQLITE_NOTADB", 26))
@@ -368,8 +456,10 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
                 conn.execute("BEGIN IMMEDIATE")
                 # 書き込みの番を取ってから確かめ直す（別の process が先に作り直していたら何もしない）
                 if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                    for table in ("hikae", "mark", "alias"):
-                        conn.execute(f"DROP TABLE IF EXISTS {table}")
+                    old = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table','view') "
+                                       "AND name IN ('hikae','obs','taint','mark','alias')").fetchall()
+                    for kind, name in sorted(old, key=lambda x: x[0] != "view"):
+                        conn.execute(f"DROP {'VIEW' if kind == 'view' else 'TABLE'} IF EXISTS {name}")
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             conn.executescript(_SCHEMA)
@@ -391,6 +481,31 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
     raise RuntimeError("unreachable")
 
 
+def _finite_ts(ts: Any) -> Optional[float]:
+    """発言の時刻。数でない・無限大・NaN・大きすぎる数は、時刻なし（規則 S7）。"""
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    try:
+        t = float(ts)
+    except (OverflowError, ValueError):
+        return None
+    return t if math.isfinite(t) else None
+
+
+class _Rev:
+    """文字の順を逆にして比べるための包み（min で「大きい方」を選ぶ）。"""
+    __slots__ = ("s",)
+
+    def __init__(self, s: str):
+        self.s = s
+
+    def __lt__(self, other: "_Rev") -> bool:
+        return self.s > other.s
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Rev) and self.s == other.s
+
+
 class Store:
     def __init__(self, conn: sqlite3.Connection, cfg: Config):
         self.conn = conn
@@ -408,9 +523,9 @@ class Store:
             return
         self.conn.execute("INSERT OR REPLACE INTO alias VALUES(?,?)", (session_id, self.conversation_of(old_session_id)))
 
-    # -- 控えを取る（規則 S1〜S5）
+    # -- 控えを取る（規則 S1〜S6）
     def scan(self, conversation_id: str, history: list) -> int:
-        """履歴の末尾を調べて控えに足す。何度呼んでも、どの順で呼んでも同じ行になる。"""
+        """履歴の末尾を調べて、発言ごとの記録と秘密の印を足す。何度呼んでも、どの順で呼んでも同じ行になる。"""
         n = 0
         now = time.time()
         calls = call_index(m for m in (history or []) if isinstance(m, dict))  # 末尾だけでなく、渡された履歴の全部から
@@ -426,14 +541,19 @@ class Store:
                 content = m.get("content")
                 if m.get("_compressed_summary") or (isinstance(content, str) and content.lstrip().startswith(SUMMARY_PREFIX)):
                     continue
-                ts = m.get("timestamp")
-                has_ts = isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                context = context_of(m, calls)
-                if context is None:  # 規則 E5a の 5: 呼び出しが見つからない道具の結果からは取らない
-                    continue
-                for o in extract(role, content, self.cfg, context):
+                uid = clean_text(str(uid))
+                t = _finite_ts(m.get("timestamp"))
+                # 規則 S7: 1 件の発言の失敗を、同じ回のほかの発言の記録と印へ広げない
+                self.conn.execute("SAVEPOINT one_message")
+                try:
+                    n += self._scan_one(conversation_id, m, uid, role, content, t, now, calls)
+                except sqlite3.Error:
+                    raise  # 控えのファイルの側の失敗（ロックなど）は、この回を丸ごと見送る（規則 F1）
+                except Exception:
+                    self.conn.execute("ROLLBACK TO one_message")
+                    self._taint(conversation_id, uid, [UNREADABLE], t, now)  # 読めなかった発言は、秘密と同じに扱う
                     n += 1
-                    self._upsert(conversation_id, o, str(uid), float(ts) if has_ts else None, now)
+                self.conn.execute("RELEASE one_message")
             if n:
                 self._enforce_caps(conversation_id)
             self.conn.execute("COMMIT")
@@ -442,59 +562,109 @@ class Store:
             raise
         return n
 
+    def _scan_one(self, conv: str, m: dict, uid: str, role: str, content: Any, t: Optional[float], now: float, calls: dict) -> int:
+        context = context_of(m, calls)
+        found = extract(role, content, self.cfg, own_context(m) if context is None else context)
+        words = [o.label for o in found if o.kind == "秘密"]
+        if words:  # 規則 S6: この版に秘密の語がある
+            self._taint(conv, uid, words, t, now)
+            return len(words)
+        if context is None:  # 規則 E5a の 5: 呼び出しを確かめられない道具の結果からは取らない
+            return 0
+        if self.conn.execute("SELECT 1 FROM taint WHERE uid=? LIMIT 1", (uid,)).fetchone():
+            return 0  # 規則 S6: 印の付いた発言からは、どの版を読んでも取らない
+        for o in found:
+            self._upsert(conv, o, uid, t, now)
+        return len(found)
+
+    def _taint(self, conv: str, uid: str, words: Iterable, t: Optional[float], now: float) -> None:
+        """規則 S6: 印を付け、この発言から前に取ったものを全部消す（どの会話の ID で取ったものも）。"""
+        for w in words:
+            self.conn.execute("INSERT OR IGNORE INTO taint VALUES(?,?,?,?)", (conv, uid, w, t if t is not None else now))
+        self.conn.execute("DELETE FROM obs WHERE uid=?", (uid,))
+
     def _upsert(self, conv: str, o: Obs, uid: str, ts: Optional[float], now: float) -> None:
-        key = (conv, o.kind, o.label, o.value)
-        cur = self.conn.execute(
-            "SELECT first_uid, first_ts, last_uid, last_ts, decided, seq, hint FROM hikae "
-            "WHERE conversation_id=? AND kind=? AND label=? AND value=?", key).fetchone()
+        """発言 uid から値 o を取った、という記録。同じ発言の別の版から同じ値を取っても 1 件のまま。"""
+        key = (conv, o.kind, o.label, o.value, uid)
+        where = "WHERE conversation_id=? AND kind=? AND label=? AND value=? AND uid=?"
+        cur = self.conn.execute("SELECT ts, has_ts, decided, seq, hint FROM obs " + where, key).fetchone()
         if cur is None:
-            t = ts if ts is not None else now
-            self.conn.execute("INSERT INTO hikae VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                              key + (uid, t, uid, t, int(o.decided), o.seq, o.hint))
+            self.conn.execute("INSERT INTO obs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                              key + (ts if ts is not None else now, int(ts is not None), int(o.decided), o.seq, o.hint))
             return
-        first_uid, first_ts, last_uid, last_ts, decided, seq, hint = cur
-        if ts is not None:  # 時刻の無い発言は、すでにある行の最初・最後を動かさない（規則 S4）
-            if (ts, uid) < (first_ts, first_uid):
-                first_uid, first_ts, hint = uid, ts, o.hint  # 手がかりは「最初に出た発言」のもの
-            elif (ts, uid) == (first_ts, first_uid):
-                hint = o.hint
-            if (ts, uid) > (last_ts, last_uid):
-                last_uid, last_ts, seq = uid, ts, o.seq
-            elif (ts, uid) == (last_ts, last_uid):
-                seq = min(seq, o.seq)
-        decided = int(bool(decided) or o.decided)
-        self.conn.execute(
-            "UPDATE hikae SET first_uid=?, first_ts=?, last_uid=?, last_ts=?, decided=?, seq=?, hint=? "
-            "WHERE conversation_id=? AND kind=? AND label=? AND value=?",
-            (first_uid, first_ts, last_uid, last_ts, decided, seq, hint) + key)
+        old_ts, has_ts, decided, seq, hint = cur
+        if ts is not None:  # 同じ発言の版で時刻が違う時は小さい方（読む順によらない。規則 S2）
+            old_ts, has_ts = (min(old_ts, ts) if has_ts else ts), 1
+        # 版ごとに文の位置や手がかりが違う時は、読む順によらず同じものを選ぶ（位置の小さい方。同じなら文字の順で大きい方）
+        best = min((seq, _Rev(hint)), (o.seq, _Rev(o.hint)))
+        seq, hint = best[0], best[1].s
+        self.conn.execute("UPDATE obs SET ts=?, has_ts=?, decided=?, seq=?, hint=? " + where,
+                          (old_ts, has_ts, int(bool(decided) or o.decided), seq, hint) + key)
 
     def _enforce_caps(self, conv: str) -> None:
         cap = self.cfg.max_rows_per_conversation
-        count = self.conn.execute("SELECT count(*) FROM hikae WHERE conversation_id=?", (conv,)).fetchone()[0]
+        count = self.conn.execute("SELECT count(*) FROM (SELECT DISTINCT kind, label, value FROM obs WHERE conversation_id=?)",
+                                  (conv,)).fetchone()[0]
         if count > cap:
-            # 捨てる順: ID の古いもの → 秘密 → 明示・決定の古いもの
-            self.conn.execute(
-                "DELETE FROM hikae WHERE conversation_id=?1 AND (kind, label, value) IN ("
-                " SELECT kind, label, value FROM hikae WHERE conversation_id=?1"
-                " ORDER BY CASE kind WHEN 'ID' THEN 0 WHEN '秘密' THEN 1 ELSE 2 END, last_ts, value LIMIT ?2)",
-                (conv, count - cap))
-        total = self.conn.execute("SELECT count(*) FROM hikae").fetchone()[0]
-        while total > self.cfg.max_rows_total:
+            # 捨てる順: ID の古いもの → 明示・決定の古いもの（秘密の印は捨てない。規則 S6）
+            rows = [r for r in self.rows(conv) if r.kind != "秘密"]
+            rows.sort(key=lambda r: (0 if r.kind == "ID" else 1, r.last_ts, r.value))
+            for r in rows[: count - cap]:
+                self.conn.execute("DELETE FROM obs WHERE conversation_id=? AND kind=? AND label=? AND value=?",
+                                  (conv, r.kind, r.label, r.value))
+        n_obs = self.conn.execute("SELECT count(*) FROM obs WHERE conversation_id=?", (conv,)).fetchone()[0]
+        if n_obs > self.cfg.max_obs_per_conversation:
+            # 行の「最初」「最後」ではない途中の記録を、古い順に捨てる（行は変わらない）
+            keep = set()
+            for r in self.rows(conv):
+                keep.add((r.kind, r.label, r.value, r.first_uid))
+                keep.add((r.kind, r.label, r.value, r.last_uid))
+            middle = [x for x in self.conn.execute(
+                "SELECT kind, label, value, uid FROM obs WHERE conversation_id=? ORDER BY ts, uid", (conv,)) if tuple(x) not in keep]
+            for kind, label, value, uid in middle[: n_obs - self.cfg.max_obs_per_conversation]:
+                self.conn.execute("DELETE FROM obs WHERE conversation_id=? AND kind=? AND label=? AND value=? AND uid=?",
+                                  (conv, kind, label, value, uid))
+
+        def over() -> bool:
+            values = self.conn.execute("SELECT count(*) FROM (SELECT DISTINCT conversation_id, kind, label, value FROM obs)").fetchone()[0]
+            total = self.conn.execute("SELECT count(*) FROM obs").fetchone()[0]
+            return values > self.cfg.max_rows_total or total > self.cfg.max_obs_total
+
+        while over():
             victim = self.conn.execute(
-                "SELECT conversation_id FROM hikae WHERE conversation_id<>? GROUP BY conversation_id "
-                "ORDER BY max(last_ts) LIMIT 1", (conv,)).fetchone()
+                "SELECT conversation_id FROM obs WHERE conversation_id<>? GROUP BY conversation_id "
+                "ORDER BY max(ts) LIMIT 1", (conv,)).fetchone()
             if victim is None:
                 break
-            for table in ("hikae", "mark"):
+            for table in ("obs", "mark"):  # taint（秘密の印）は残す。消すと、後で語の無い版を読んだ時に値が入る
                 self.conn.execute(f"DELETE FROM {table} WHERE conversation_id=?", (victim[0],))
             self.conn.execute("DELETE FROM alias WHERE conversation_id=?", (victim[0],))
-            total = self.conn.execute("SELECT count(*) FROM hikae").fetchone()[0]
+
+    def tainted_uids(self, conversation_id: str) -> list:
+        """秘密の印が付いた発言（規則 S6）。"""
+        return [r[0] for r in self.conn.execute(
+            "SELECT DISTINCT uid FROM taint WHERE conversation_id=? ORDER BY uid", (conversation_id,))]
 
     def rows(self, conversation_id: str) -> list[Row]:
-        cur = self.conn.execute(
-            "SELECT kind, label, value, first_uid, first_ts, last_uid, last_ts, decided, seq, hint FROM hikae "
-            "WHERE conversation_id=? ORDER BY kind, label, value", (conversation_id,))
-        return [Row(k, l, v, fu, ft, lu, lt, bool(d), s, h) for (k, l, v, fu, ft, lu, lt, d, s, h) in cur.fetchall()]
+        """控えの行。保存してある行ではなく、発言ごとの記録（印の付いた発言の分は scan が消してある）を値ごとにまとめる。
+        最初・最後は発言の時刻（同じなら ID）で決める。時刻のある記録が 1 つでもあれば、時刻の無い記録は最初・最後にしない（規則 S4）。"""
+        groups: dict = {}
+        for k, l, v, uid, ts, has_ts, decided, seq, hint in self.conn.execute(
+                "SELECT kind, label, value, uid, ts, has_ts, decided, seq, hint FROM obs WHERE conversation_id=?", (conversation_id,)):
+            groups.setdefault((k, l, v), []).append((ts, uid, has_ts, decided, seq, hint))
+        out = []
+        for (k, l, v), items in groups.items():
+            timed = [x for x in items if x[2]] or items
+            first, last = min(timed), max(timed)
+            out.append(Row(k, l, v, first[1], first[0], last[1], last[0], any(x[3] for x in items), last[4], first[5]))
+        marks: dict = {}
+        for word, uid, ts in self.conn.execute("SELECT word, uid, ts FROM taint WHERE conversation_id=?", (conversation_id,)):
+            if word not in _MARKERS:
+                marks.setdefault(word, []).append((ts, uid))
+        for word, items in marks.items():
+            first, last = min(items), max(items)
+            out.append(Row("秘密", word, "", first[1], first[0], last[1], last[0], False, 0, ""))
+        return sorted(out, key=lambda r: (r.kind, r.label, r.value))
 
     # -- 印と添付（規則 M1〜M5）
     def mark(self, conversation_id: str) -> None:
@@ -530,11 +700,11 @@ class Store:
         if not rows:
             return ""
         limit = self.cfg.inject_max_bytes
-        size = lambda s: len(s.encode("utf-8"))
+        size = lambda s: len(s.encode("utf-8", "replace"))
         texts = sorted((r for r in rows if r.kind == "明示"), key=lambda r: (r.last_ts, r.last_uid, r.seq, r.value))
         ids = sorted((r for r in rows if r.kind == "ID"), key=lambda r: (not r.decided, -r.last_ts, r.value))
         secrets = sorted({r.label for r in rows if r.kind == "秘密"})
-        secret_line = ("秘密: " + "、".join(f"「{w}」" for w in secrets) + "の記載あり（値は控えていない。場所は recall で開ける）") if secrets else ""
+        secret_line = (SECRET_LINE_HEAD + "、".join(f"「{w}」" for w in secrets) + SECRET_LINE_TAIL) if secrets else ""
         fixed = size(BLOCK_HEAD) + 1 + size(BLOCK_CLOSE) + (size(secret_line) + 1 if secret_line else 0)
         rest_line_room = size("ほか 99999 件は recall で探せる") + 1
         budget = limit - fixed - rest_line_room
@@ -610,12 +780,12 @@ def _fragments(term: bytes) -> set:
     t = term.decode("utf-8", "ignore")
     if t.isascii():
         return set()
-    return {t[i:i + 2].encode("utf-8") for i in range(len(t) - 1)} or {term}
+    return {t[i:i + 2].encode("utf-8", "replace") for i in range(len(t) - 1)} or {term}
 
 
 def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]] = None,
            limit: Optional[int] = None) -> dict:
-    terms = [t.lower().encode("utf-8") for t in (query or "").split()]
+    terms = [t.lower().encode("utf-8", "replace") for t in (query or "").split()]
     limit = max(1, min(int(limit or cfg.recall_limit), cfg.recall_max_limit))
     if not terms:
         return {"query": query, "total": 0, "partial": False, "results": [], "note": "query が空です"}
@@ -627,27 +797,32 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
             continue
         if ln.role == "tool" and ln.tool == "recall":  # 規則 R1: 自分の過去の結果は探さない
             continue
-        raw = strip_own_block(ln.text).encode("utf-8")
+        text = clean_text(strip_own_block(ln.text))
+        marks = secret_marks(text, cfg, ln.secret) if cfg.recall_redact else []
+        # 規則 R5: 伏せる発言は、本文では探さない。当たるのは「当たった秘密の語」だけ（値を当てて確かめられないように）
+        raw = ("\n".join(w for w in marks if w not in _MARKERS) if marks else text).encode("utf-8", "replace")
         low = raw.lower()
         found = [low.find(t) for t in terms]
         hit = sum(1 for p in found if p >= 0)
         if hit == len(terms):
-            scored.append((hit, 0, idx, ln, raw, min(found)))
+            scored.append((hit, 0, idx, ln, raw, min(found), bool(marks)))
             continue
         gfound = [low.find(g) for g in grams]  # 規則 R3: 語を 2 文字ずつに切った断片の重なり
         share = sum(1 for p in gfound if p >= 0)
+        if marks:  # 伏せる発言は、語がそのまま当たった時だけ（断片の重なりでは候補にしない）
+            if hit:
+                scored.append((hit, 0, idx, ln, raw, 0, True))
+            continue
         if hit or (grams and share * 3 >= max(len(grams), 6)):
             at = min([p for p in found if p >= 0] or [p for p in gfound if p >= 0])
-            scored.append((hit, share, idx, ln, raw, at))
+            scored.append((hit, share, idx, ln, raw, at, False))
     full = [s for s in scored if s[0] == len(terms)]
     partial = not full and bool(scored)
     picked = sorted(full or scored, key=lambda s: (-s[0], -s[1], -s[2]))
     results = []
-    for _hit, _share, _idx, ln, raw, at in picked[:limit]:
-        text = raw.decode("utf-8")
-        shown = _shown(text, cfg, ln.secret)
+    for _hit, _share, _idx, ln, raw, at, masked in picked[:limit]:
         # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
-        snippet = shown if shown != text else _snippet(raw, raw, at, cfg)
+        snippet = mask_secrets(clean_text(strip_own_block(ln.text)), cfg, ln.secret) if masked else _snippet(raw, raw, at, cfg)
         results.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
                         "snippet": snippet})
     out = {"query": query, "total": len(picked), "partial": partial, "results": results}
@@ -677,7 +852,7 @@ def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: in
     span = lines[max(0, i - around): i + around + 1]
     chunks = []
     for ln in span:
-        shown = _shown(strip_own_block(ln.text), cfg, ln.secret).encode("utf-8")
+        shown = _shown(clean_text(strip_own_block(ln.text)), cfg, ln.secret).encode("utf-8", "replace")
         chunks.append((ln, shown))
     total = sum(len(b) for _, b in chunks)
     pages = max(1, -(-total // cfg.page_bytes))

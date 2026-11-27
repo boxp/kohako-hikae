@@ -84,10 +84,10 @@ class WholeMessageExtract(unittest.TestCase):
         history = [m("a1", "assistant", "", 1.0, tool_calls=[call("c5", "read_file", path="t5.txt")]),
                    m("t5", "tool", TOOL5_PLAIN, 2.0, tool_call_id="c5", tool_name="read_file")]
         self.assertEqual(scanned(history)[0], [("ID", "", "RX-55731")])
-        self.assertEqual(scanned([m("t5", "tool", TOOL5_PLAIN, 2.0)])[0], [("ID", "", "RX-55731")])
+        self.assertEqual(scanned([m("t5", "tool", TOOL5_PLAIN, 2.0)])[0], [])  # 例 6q: 呼び出しの ID が無ければ取らない
 
     def test_own_block_in_a_part_does_not_make_a_message_secret(self):
-        block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり\n" + core.BLOCK_CLOSE
+        block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり（値は控えていない。場所は recall で開ける）\n" + core.BLOCK_CLOSE
         rows, _ = scanned([m("u1", "user", [{"type": "text", "text": "BOXP-14 を承認。\n" + block}], 1.0)])
         self.assertIn(("ID", "", "BOXP-14"), rows)
         self.assertNotIn("秘密", [r[0] for r in rows])
@@ -96,8 +96,9 @@ class WholeMessageExtract(unittest.TestCase):
 class WholeMessageRecall(unittest.TestCase):
     def test_r5_word_outside_the_shown_text_masks_the_body(self):
         lines = [core.Line("p01aaaaaaaaaa", "tool", "read_file", 1.0, "AB-1234", secret=("token",))]
-        for out in (core.search(lines, "AB-1234", CFG), core.open_ref(lines, "p01", CFG)):
-            self.assertNotIn("AB-1234", repr(out).replace("'query': 'AB-1234'", ""))
+        self.assertEqual(core.search(lines, "AB-1234", CFG)["total"], 0)  # 伏せた発言は本文で探さない
+        for out in (core.search(lines, "token", CFG), core.open_ref(lines, "p01", CFG)):
+            self.assertNotIn("AB-1234", repr(out))
             self.assertIn("［伏せ: 秘密の語「token」を含む発言のため、本文（7 byte）は返さない］", repr(out))
 
     def test_r5_result_whose_call_is_missing(self):

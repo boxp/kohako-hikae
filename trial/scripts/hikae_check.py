@@ -23,5 +23,12 @@ for conv in convs:
     miss = [w for w in want_ids if w not in vals] + [w for w in want_text if not any(v.startswith(w) for v in vals)]
     secret = [r for r in rows if r[0] == conv and r[1] == "秘密"]
     print(f"  conv {conv[:20]} rows={len(vals)} missing={miss} secret_rows={[(r[2], r[3]) for r in secret]}")
-dump = "\n".join("|".join(str(c) for c in r) for r in con.execute("select kind, label, value, hint from hikae"))  # 値・ラベル・手がかりだけ（発言の ID は 16 進なので除く）
+dump = "\n".join("|".join(str(c) for c in r) for r in con.execute("select kind, label, value, hint from obs"))  # 値・ラベル・手がかりだけ（発言の ID は 16 進なので除く）
+n_obs = con.execute("select count(*) from obs").fetchone()[0]
+marks = con.execute("select conversation_id, uid, word from taint").fetchall()
+left = con.execute("select count(*) from obs o join taint t on t.conversation_id=o.conversation_id and t.uid=o.uid").fetchone()[0]
+print(f"  records(obs)={n_obs} secret marks: messages={len({(m[0], m[1]) for m in marks})} words={sorted({m[2] for m in marks})} records left from marked messages={left}")
+for w in os.environ.get("ABSENT", "").split(","):
+    if w:
+        print(f"  {w} in hikae.db:", w in dump)
 print("  7290 in hikae.db:", "7290" in dump, "| 4815 in hikae.db:", "4815" in dump)

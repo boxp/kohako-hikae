@@ -21,7 +21,17 @@ TOOL11 = '{"content": "23|重要: 宅配ロッカーの暗証は 4815 から 729
 
 
 def msg(uid, role, content, ts):
-    return {"message_uid": uid, "role": role, "content": content, "timestamp": ts}
+    out = {"message_uid": uid, "role": role, "content": content, "timestamp": ts}
+    if role == "tool":
+        out["tool_call_id"] = "call-" + uid  # 呼び出しを確かめられない道具の結果からは取らない（規則 E5a の 5）
+    return out
+
+
+def scan(store, conv, history):
+    """道具の結果を生んだ呼び出し（秘密の語なし）を履歴の先頭に足して読ませる。"""
+    calls = [{"id": m["tool_call_id"], "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+             for m in history if m.get("tool_call_id")]
+    return store.scan(conv, [{"role": "assistant", "content": "", "tool_calls": calls}] + list(history))
 
 
 def obs(role, content):
@@ -82,13 +92,13 @@ class ExtractExamples(unittest.TestCase):
         self.assertEqual([(o.kind, o.label, o.value) for o in core.extract("tool", text, CFG)], [("秘密", "token", "")])
 
     def test_e5_own_block_does_not_make_a_message_secret(self):
-        block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり\n" + core.BLOCK_CLOSE
+        block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり（値は控えていない。場所は recall で開ける）\n" + core.BLOCK_CLOSE
         self.assertEqual(obs("user", "BOXP-14 を承認。\n" + block),
                          sorted([("ID", "", "BOXP-14", True), ("明示", "決定", "BOXP-14 を承認", False)]))
 
     def test_e5_secret_message_reaches_neither_the_file_nor_the_block(self):
         store = core.Store(sqlite3.connect(":memory:"), CFG)
-        store.scan("c1", [msg("u1", "user", "パスワード:\nAB-1234", 1.0), msg("u2", "tool", "token は次のとおり:\nCD-5678", 2.0)])
+        scan(store, "c1", [msg("u1", "user", "パスワード:\nAB-1234", 1.0), msg("u2", "tool", "token は次のとおり:\nCD-5678", 2.0)])
         self.assertNotIn("AB-1234", "\n".join(store.conn.iterdump()))
         self.assertNotIn("CD-5678", "\n".join(store.conn.iterdump()))
         self.assertNotIn("AB-1234", store.render("c1"))
@@ -155,22 +165,22 @@ class StoreRules(unittest.TestCase):
 
     def test_s1_same_message_many_times_is_one_row(self):
         for _ in range(3):
-            self.store.scan("c1", self.history)
+            scan(self.store, "c1", self.history)
         keys = [(r.kind, r.label, r.value) for r in self.rows()]
         self.assertEqual(len(keys), len(set(keys)))
         r = {x.value: x for x in self.rows()}["BOXP-900"]
         self.assertEqual((r.first_uid, r.last_uid), ("u03", "u09"))
 
     def test_s2_any_order_gives_same_rows(self):
-        self.store.scan("c1", self.history)
+        scan(self.store, "c1", self.history)
         other = core.Store(sqlite3.connect(":memory:"), CFG)
         for m in reversed(self.history):
-            other.scan("c1", [m])
+            scan(other, "c1", [m])
         self.assertEqual(self.rows(), other.rows("c1"))
 
     def test_skips_summary_own_block_and_messages_without_uid(self):
         block = core.BLOCK_HEAD + "\nID: ZZ-999\n" + core.BLOCK_CLOSE
-        self.store.scan("c1", [
+        scan(self.store, "c1", [
             msg("s1", "user", "[CONTEXT COMPACTION — REFERENCE ONLY] BOXP-111 は中止", 1.0),
             msg("u1", "user", "こんにちは\n\n" + block, 2.0),
             {"role": "user", "content": "BOXP-222 を承認", "timestamp": 3.0},
@@ -180,26 +190,26 @@ class StoreRules(unittest.TestCase):
     def test_only_tail_is_read(self):
         cfg = core.Config(scan_tail=2)
         store = core.Store(sqlite3.connect(":memory:"), cfg)
-        store.scan("c1", [msg("a", "user", "AA-11", 1.0), msg("b", "user", "BB-22", 2.0), msg("c", "user", "CC-33", 3.0)])
+        scan(store, "c1", [msg("a", "user", "AA-11", 1.0), msg("b", "user", "BB-22", 2.0), msg("c", "user", "CC-33", 3.0)])
         self.assertEqual([r.value for r in store.rows("c1")], ["BB-22", "CC-33"])
 
     def test_conversations_do_not_mix(self):
-        self.store.scan("c1", self.history)
-        self.store.scan("c2", [msg("x1", "user", "ZZ-42 を承認", 1.0)])
+        scan(self.store, "c1", self.history)
+        scan(self.store, "c2", [msg("x1", "user", "ZZ-42 を承認", 1.0)])
         self.assertEqual([r.value for r in self.rows("c2")], ["ZZ-42", "ZZ-42 を承認"])
         self.assertNotIn("ZZ-42", [r.value for r in self.rows("c1")])
         self.assertIn("ZZ-42", self.store.render("c2"))
         self.assertNotIn("BOXP-900", self.store.render("c2"))
 
     def test_secret_value_is_nowhere(self):
-        self.store.scan("c1", self.history)
+        scan(self.store, "c1", self.history)
         dump = "\n".join(self.store.conn.iterdump())
         self.assertNotIn("7290", dump)
         self.assertNotIn("4815", dump)
         self.assertNotIn("7290", self.store.render("c1"))
 
     def test_render_example(self):
-        self.store.scan("c1", self.history)
+        scan(self.store, "c1", self.history)
         self.assertEqual(self.store.render("c1"), "\n".join([
             core.BLOCK_HEAD,
             "決定: BOXP-900 のデプロイは承認する。ただし金曜の夜は避けて、実行前に必ず一言ちょうだい",
@@ -216,7 +226,7 @@ class StoreRules(unittest.TestCase):
     def test_render_fits_the_byte_limit_and_counts_the_rest(self):
         cfg = core.Config(inject_max_bytes=760)
         store = core.Store(sqlite3.connect(":memory:"), cfg)
-        store.scan("c1", self.history)
+        scan(store, "c1", self.history)
         text = store.render("c1")
         self.assertLessEqual(len(text.encode()), 760)
         self.assertTrue(text.startswith(core.BLOCK_HEAD) and text.endswith(core.BLOCK_CLOSE))
@@ -227,7 +237,7 @@ class StoreRules(unittest.TestCase):
         self.assertEqual(self.store.render("nobody"), "")
 
     def test_m_mark_then_one_injection(self):
-        self.store.scan("c1", self.history)
+        scan(self.store, "c1", self.history)
         self.assertIsNone(self.store.take_injection("c1"))
         self.store.mark("c1")
         self.store.mark("c1")
@@ -241,7 +251,7 @@ class StoreRules(unittest.TestCase):
         self.assertEqual(self.store.counters("c9"), (1, 0, False))
 
     def test_alias_follows_rotation(self):
-        self.store.scan("old", self.history)
+        scan(self.store, "old", self.history)
         self.store.alias("new", "old")
         self.assertEqual(self.store.conversation_of("new"), "old")
         self.store.alias("newer", "new")
@@ -250,7 +260,7 @@ class StoreRules(unittest.TestCase):
     def test_per_conversation_cap_drops_oldest_ids(self):
         cfg = core.Config(max_rows_per_conversation=5)
         store = core.Store(sqlite3.connect(":memory:"), cfg)
-        store.scan("c1", [msg("d", "user", "DD-10 を承認", 1.0)] + [msg(f"m{i}", "tool", f"XX-{i:03d}", 10.0 + i) for i in range(10)])
+        scan(store, "c1", [msg("d", "user", "DD-10 を承認", 1.0)] + [msg(f"m{i}", "tool", f"XX-{i:03d}", 10.0 + i) for i in range(10)])
         values = [r.value for r in store.rows("c1")]
         self.assertEqual(len(values), 5)
         self.assertIn("DD-10 を承認", values)  # 明示・決定は ID より先には捨てない
@@ -262,12 +272,12 @@ class StoreRules(unittest.TestCase):
             path = os.path.join(d, "hikae.db")
             store = core.Store(core.open_db(path), CFG)
             for c in range(6):
-                store.scan(f"c{c}", [msg(f"m{c}-{i}", "user", "覚えておいて、" + "あ" * 60 + f" NO-{c}{i:04d} を承認", float(c * 10000 + i)) for i in range(200)]
+                scan(store, f"c{c}", [msg(f"m{c}-{i}", "user", "覚えておいて、" + "あ" * 60 + f" NO-{c}{i:04d} を承認", float(c * 10000 + i)) for i in range(200)]
                            + [msg(f"t{c}-{i}", "tool", " ".join(f"ID-{c}{i:02d}{j:03d}" for j in range(50)), float(c * 10000 + 500 + i)) for i in range(20)])
             total = store.conn.execute("select count(*) from hikae").fetchone()[0]
             self.assertLessEqual(total, CFG.max_rows_total)
             store.conn.close()
-            self.assertLessEqual(sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)), 1024 * 1024)
+            self.assertLessEqual(sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)), 2 * 1024 * 1024)
 
     def test_file_from_an_older_layout_is_rebuilt(self):
         with tempfile.TemporaryDirectory() as d:
@@ -278,7 +288,7 @@ class StoreRules(unittest.TestCase):
             old.commit()
             old.close()
             store = core.Store(core.open_db(path), CFG)
-            store.scan("c1", self.history)
+            scan(store, "c1", self.history)
             values = [r.value for r in store.rows("c1")]
             self.assertIn("RX-55731", values)
             self.assertNotIn("OLD-11", values)
@@ -290,14 +300,14 @@ class StoreRules(unittest.TestCase):
             with open(path, "wb") as f:
                 f.write(b"this is not a database" * 100)
             store = core.Store(core.open_db(path), CFG)
-            store.scan("c1", self.history)
+            scan(store, "c1", self.history)
             self.assertTrue(store.rows("c1"))
 
     def test_f3_locked_file_is_not_deleted(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "hikae.db")
             store = core.Store(core.open_db(path), CFG)
-            store.scan("c1", self.history)
+            scan(store, "c1", self.history)
             before = [r.value for r in store.rows("c1")]
             self.assertTrue(before)
             store.conn.close()
