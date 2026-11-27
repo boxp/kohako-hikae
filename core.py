@@ -529,6 +529,8 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     for idx, ln in enumerate(lines):
         if wanted and ln.role not in wanted:
             continue
+        if ln.role == "tool" and ln.tool == "recall":  # 規則 R1: 自分の過去の結果は探さない
+            continue
         raw = strip_own_block(ln.text).encode("utf-8")
         low = raw.lower()
         found = [low.find(t) for t in terms]

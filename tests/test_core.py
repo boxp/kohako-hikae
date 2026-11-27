@@ -309,6 +309,11 @@ class RecallExamples(unittest.TestCase):
         self.assertEqual(core.search(ROWS, "QQ-4815", CFG)["total"], 0)  # 番号は断片にしない（48・15 だけの一致は返さない）
         self.assertEqual(core.search(ROWS, "QQ-4815 31", CFG)["total"], 2)  # 語の 1 つ（31）がそのまま当たる発言（通知と受付番号）は一部一致
 
+    def test_r1b_earlier_recall_results_are_not_searched(self):
+        rows = ROWS + [core.Line("r99aaaaaaaaaa", "tool", "recall", 1600.0, '{"query": "青い傘", "results": [{"snippet": "合言葉は「青い傘」"}]}')]
+        out = core.search(rows, "青い傘", CFG)
+        self.assertEqual([h["ref"] for h in out["results"]], ["u09aaaaaaaa"])
+
     def test_r5_newest_first_limit_and_roles(self):
         out = core.search(ROWS, "BOXP-900", CFG)
         self.assertEqual([h["ref"] for h in out["results"]], ["u09aaaaaaaa", "u03aaaaaaaa"])
