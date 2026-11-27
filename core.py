@@ -21,7 +21,7 @@ BLOCK_CLOSE = "[控えここまで]"
 _BLOCK_RE = re.compile(r"\[控え（.*?" + re.escape(BLOCK_CLOSE), re.S)
 SUMMARY_PREFIX = "[CONTEXT COMPACTION"
 _SENTENCE_END = re.compile(r"[。！？\n]+")
-_MASK_TOKEN = re.compile(r"(?<![0-9A-Za-z_])(?=[0-9A-Za-z_\-]*[0-9])[0-9A-Za-z_][0-9A-Za-z_\-]+")
+_MASK_TOKEN = re.compile(r"[0-9A-Za-z_][0-9A-Za-z_\-]*")
 
 
 @dataclass(frozen=True)
@@ -237,21 +237,46 @@ def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
 
 
 def mask_secrets(text: str, cfg: Config) -> str:
-    """規則 V3: 秘密の語を含む文の中の、数字を含む英数字の並びを同じ長さの * にする（byte の長さは変えない）。"""
+    """規則 R5・V3: 秘密の語を含む文を伏せる（byte の長さは変えない）。
+
+    最初の秘密の語より後ろは空白以外をすべて *、前は英数字の並びを * にする。
+    秘密の語の後ろに文字が無いまま文が終わる時は、次の 1 文も丸ごと伏せる。"""
     out = []
     pos = 0
-    for m in _SENTENCE_END.finditer(text):
-        out.append(_mask_sentence(text[pos:m.start()], cfg))
+    carry = False
+    for m in list(_SENTENCE_END.finditer(text)) + [None]:
+        seg = text[pos:m.start()] if m else text[pos:]
+        if carry and seg.strip():
+            out.append(_stars(seg))
+            carry = False
+        else:
+            masked, dangling = _mask_sentence(seg, cfg)
+            out.append(masked)
+            carry = carry or dangling
+        if m is None:
+            break
         out.append(m.group(0))
         pos = m.end()
-    out.append(_mask_sentence(text[pos:], cfg))
     return "".join(out)
 
 
-def _mask_sentence(s: str, cfg: Config) -> str:
-    if not s or not _has(s.lower(), cfg.secret_words):
-        return s
-    return _MASK_TOKEN.sub(lambda m: "*" * len(m.group(0)), s)
+def _stars(s: str) -> str:
+    return "".join(c if c.isspace() else "*" * len(c.encode("utf-8")) for c in s)
+
+
+def _mask_sentence(s: str, cfg: Config) -> tuple:
+    """(伏せた文, 秘密の語の後ろに値らしい文字が無かったか) を返す。"""
+    first = None
+    for w in cfg.secret_words:
+        m = re.search(re.escape(w), s, re.I)
+        if m and (first is None or m.start() < first.start()):
+            first = m
+    if first is None:
+        return s, False
+    head = _MASK_TOKEN.sub(lambda m: "*" * len(m.group(0)), s[:first.start()])
+    tail = s[first.end():]
+    dangling = not any(c.isalnum() for c in tail)
+    return head + first.group(0) + _stars(tail), dangling
 
 
 # ---------------------------------------------------------------- 保存
@@ -271,11 +296,27 @@ CREATE TABLE IF NOT EXISTS alias(session_id TEXT PRIMARY KEY, conversation_id TE
 SCHEMA_VERSION = 2  # 表の形を変えたら上げる。違う版のファイルは空から作り直す（控えは近道なので失ってよい）
 
 
-def open_db(path: str) -> sqlite3.Connection:
-    """控えのファイルを開く。壊れていたら消して空から作り直す（規則 F3）。表の形が古い時も作り直す。"""
+_BROKEN_CODES = (getattr(sqlite3, "SQLITE_CORRUPT", 11), getattr(sqlite3, "SQLITE_NOTADB", 26))
+_BROKEN_WORDS = ("not a database", "malformed", "disk image")
+
+
+def _is_broken(e: sqlite3.DatabaseError) -> bool:
+    """ファイルそのものが壊れている時だけ True。ロック待ち・書けない・そのほかは False（消してはいけない）。"""
+    code = getattr(e, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in _BROKEN_CODES
+    return any(w in str(e).lower() for w in _BROKEN_WORDS)
+
+
+def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
+    """控えのファイルを開く。壊れていたら消して空から作り直す（規則 F3）。表の形が古い時も作り直す。
+
+    消すのは SQLite が「データベースではない」「中身が壊れている」と答えた時だけ。
+    ほかの process のロックを待ち切れなかった時などは、消さずにそのまま例外を上げる（呼んだ hook がその回を見送る。規則 F1）。"""
     for attempt in (0, 1):
+        conn = None
         try:
-            conn = sqlite3.connect(path, timeout=5, check_same_thread=False, isolation_level=None)
+            conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None)
             conn.execute("PRAGMA journal_mode=WAL")
             if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 conn.execute("BEGIN IMMEDIATE")
@@ -288,8 +329,13 @@ def open_db(path: str) -> sqlite3.Connection:
             conn.executescript(_SCHEMA)
             conn.execute("SELECT count(*) FROM hikae").fetchone()
             return conn
-        except sqlite3.DatabaseError:
-            if attempt:
+        except sqlite3.DatabaseError as e:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if attempt or not _is_broken(e):
                 raise
             for suffix in ("", "-wal", "-shm"):
                 try:

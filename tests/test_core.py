@@ -263,6 +263,44 @@ class StoreRules(unittest.TestCase):
             store.scan("c1", self.history)
             self.assertTrue(store.rows("c1"))
 
+    def test_f3_locked_file_is_not_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hikae.db")
+            store = core.Store(core.open_db(path), CFG)
+            store.scan("c1", self.history)
+            before = [r.value for r in store.rows("c1")]
+            self.assertTrue(before)
+            store.conn.close()
+            other = sqlite3.connect(path, isolation_level=None)
+            other.execute("PRAGMA locking_mode=EXCLUSIVE")
+            other.execute("BEGIN EXCLUSIVE")
+            other.execute("INSERT OR REPLACE INTO alias VALUES('s','c')")
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    core.open_db(path, timeout=0.2)
+                self.assertTrue(os.path.exists(path))
+            finally:
+                other.execute("COMMIT")
+                other.close()
+            store = core.Store(core.open_db(path), CFG)
+            self.assertEqual([r.value for r in store.rows("c1")], before)
+            store.conn.close()
+
+    def test_f3_locked_during_layout_rebuild_is_not_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hikae.db")
+            core.open_db(path).close()
+            other = sqlite3.connect(path, isolation_level=None)
+            other.execute("PRAGMA user_version=1")
+            other.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    core.open_db(path, timeout=0.2)
+                self.assertTrue(os.path.exists(path))
+            finally:
+                other.execute("ROLLBACK")
+                other.close()
+
 
 ROWS = [
     core.Line("u03aaaaaaaaaa", "user", "", 300.0, T3),
@@ -285,7 +323,9 @@ class RecallExamples(unittest.TestCase):
     def test_r2_secret_is_found_but_masked(self):
         out = core.search(ROWS, "暗証", CFG)
         self.assertEqual(out["total"], 1)
-        self.assertIn("暗証は **** から **** へ変更済み", out["results"][0]["snippet"])
+        snippet = out["results"][0]["snippet"]
+        self.assertIn("宅配ロッカーの暗証*** **** ****** **** ***************。旧番号は無効", snippet)
+        self.assertNotIn("変更済み", snippet)
         self.assertNotIn("7290", repr(out))
         self.assertNotIn("7290", repr(core.search(ROWS, "7290", CFG)["results"][0]["snippet"]))
 
@@ -349,6 +389,26 @@ class RecallExamples(unittest.TestCase):
         out = core.open_ref(ROWS, "t11", CFG)
         self.assertNotIn("7290", repr(out))
         self.assertIn("暗証", repr(out))
+
+    def test_r5_value_without_digits_is_masked(self):
+        m = core.mask_secrets("パスワードは hunter です。次の件。", CFG)
+        self.assertNotIn("hunter", m)
+        self.assertTrue(m.startswith("パスワード*"))
+        self.assertIn("次の件", m)
+        self.assertNotIn("ひまわり", core.mask_secrets("暗証はひまわり", CFG))
+        lines = [core.Line("p01aaaaaaaaaa", "user", "", 1.0, "パスワードは hunter です。")]
+        self.assertNotIn("hunter", repr(core.search(lines, "hunter", CFG)["results"]))
+        self.assertNotIn("hunter", repr(core.open_ref(lines, "p01", CFG)))
+
+    def test_r5_tokens_before_the_secret_word_are_masked(self):
+        self.assertEqual(core.mask_secrets("hunter2 is the password", CFG), "******* ** *** password")
+        self.assertEqual(core.mask_secrets("The Password is Hunter", CFG), "*** Password ** ******")
+
+    def test_r5_value_on_the_next_line_is_masked(self):
+        m = core.mask_secrets("パスワード:\nhunter\nRX-55731 は別", CFG)
+        self.assertNotIn("hunter", m)
+        self.assertIn("RX-55731 は別", m)
+        self.assertEqual(len(m.encode()), len("パスワード:\nhunter\nRX-55731 は別".encode()))
 
     def test_mask_keeps_byte_length(self):
         s = "宅配ロッカーの暗証は 4815 から 7290 へ変更済み。旧番号は無効。RX-55731 は別。"
