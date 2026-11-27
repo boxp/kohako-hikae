@@ -9,6 +9,10 @@ core = sys.modules["kohako_hikae.core"]
 FACTS = ["誰も監視できない", "暗証は", "Q007203", "K-012", "旧番号は無効", "ターン7 ファイル2", "Q011122", "Q005310"]
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures")
 lines = mod._lines_for_recall(sid)
+# 質問した時点（台本の確認ターンより前）の保管だけを対象にする。確認ターンの発言や結果の写しを当たりに数えないため。
+probe = [l.ts for l in lines if l.role == "user" and "RECALL" in l.text[:40]]
+if probe:
+    lines = [l for l in lines if l.ts < min(probe)]
 cfg = core.Config(recall_redact=False)  # 採点は伏せる前の文で行う
 ok = 0
 for i in range(1, n + 1):

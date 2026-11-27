@@ -28,9 +28,12 @@ export HERMES_BIN="$T/venv-v0.23.3/bin/hermes" PYBIN="$T/venv-v0.23.3/bin/python
 | `run-stageB.sh` / `run-real-short.sh` | 要約だけ実モデル（公式 Codex CLI）で流す。`state/ARM/codex_cap` が上限 |
 | `ask.sh` / `run-asks.sh` / `context_prompt.bb` | 文脈を渡して実モデルに聞く確認。試行全体の実呼び出しの上限（既定 24）を超えると拒否する |
 | `metrics2.bb` | 模擬サーバーの記録から、会話本体と要約の入力の合計を出す |
-| `fact_presence.sh` / `hikae_check.py` / `attach_check.py` / `recall_check.py` / `judge_actions.py` | 値が文脈にあるか、控えの重複・欠け・秘密、添付の回数、recall の結果、実モデルが出した引数の採点 |
+| `fact_presence.sh` / `hikae_check.py` / `attach_check.py` / `recall_check.py` / `recall_direct.py` | 値が文脈にあるか、控えの重複・欠け・秘密、添付の回数、recall の結果 |
+| `judge_actions.py` / `judge_ss.py` / `rerender.py` | 実モデルが出した引数の採点（recall / session_search）、今のコードで控えを作り直して文脈に差し替える |
 | `gw3.sh` / `gwpids.sh` / `stopmock.sh` / `stop_gw.sh` | 常駐 gateway と模擬サーバーの起動・停止（`HERMES_HOME` が一致する process だけを止める） |
 
 実モデルを呼ぶ台本（`run-stageB.sh`・`run-real-short.sh`・`run-asks.sh`）は利用枠を使う。回帰試験だけなら `run-procarm.sh` と `run-resident.sh`（どちらも枠 0）で足りる。
+
+BOXP-727 の試行の結果は、Obsidian vault の `Projects/kohako-hikae/trial-report.md` と `Projects/kohako-hikae/evidence/`。
 
 `trial-local-key-…` と `dummy-local` は、手元の模擬サーバーと隔離した gateway の間だけで使う固定の文字列で、秘密ではない。
