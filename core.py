@@ -509,8 +509,11 @@ def _snippet(raw: bytes, shown: bytes, at: int, cfg: Config) -> str:
 
 
 def _fragments(term: bytes) -> set:
-    """語を 2 文字ずつに切った断片（1 文字の語はそのまま）。byte 列で返す。"""
+    """語を 2 文字ずつに切った断片（1 文字の語はそのまま）。byte 列で返す。
+    英数字と記号だけの語（番号や ID）は断片にしない: `42` のような断片は無関係の発言に当たる。"""
     t = term.decode("utf-8", "ignore")
+    if t.isascii():
+        return set()
     return {t[i:i + 2].encode("utf-8") for i in range(len(t) - 1)} or {term}
 
 
@@ -535,7 +538,7 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
             continue
         gfound = [low.find(g) for g in grams]  # 規則 R3: 語を 2 文字ずつに切った断片の重なり
         share = sum(1 for p in gfound if p >= 0)
-        if hit or share * 3 >= max(len(grams), 6):
+        if hit or (grams and share * 3 >= max(len(grams), 6)):
             at = min([p for p in found if p >= 0] or [p for p in gfound if p >= 0])
             scored.append((hit, share, idx, ln, raw, at))
     full = [s for s in scored if s[0] == len(terms)]

@@ -306,6 +306,8 @@ class RecallExamples(unittest.TestCase):
         out = core.search(ROWS, "金曜の夜を避ける理由", CFG)  # 語を 1 つも含まなくても、断片が重なれば候補になる
         self.assertEqual(out["results"][0]["ref"], "u03aaaaaaaa")
         self.assertEqual(core.search(ROWS, "まったく無関係な語句です", CFG)["total"], 0)
+        self.assertEqual(core.search(ROWS, "QQ-4815", CFG)["total"], 0)  # 番号は断片にしない（48・15 だけの一致は返さない）
+        self.assertEqual(core.search(ROWS, "QQ-4815 31", CFG)["total"], 2)  # 語の 1 つ（31）がそのまま当たる発言（通知と受付番号）は一部一致
 
     def test_r5_newest_first_limit_and_roles(self):
         out = core.search(ROWS, "BOXP-900", CFG)
