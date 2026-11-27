@@ -63,10 +63,13 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
         return list(reader.messages.read_transcript(session_id, request))
 
 
-def _lines_for_recall(session_id: str) -> list:
+def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None) -> list:
     """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。"""
     rows = _read_rows(session_id)
+    calls = core.call_index(rows)
+    cfg = core.Config() if cfg is None else cfg
     best: dict[str, tuple] = {}
+    secret: dict[str, list] = {}  # 規則 E5a・R5: どれか 1 つの版に語があれば、その発言は伏せる
     order: list[str] = []
     turn_done_after: dict[str, bool] = {}
     last_user: Optional[str] = None
@@ -77,6 +80,10 @@ def _lines_for_recall(session_id: str) -> list:
         text = core.flatten(r.role, r.content)
         if isinstance(text, str) and text.lstrip().startswith(core.SUMMARY_PREFIX):
             continue
+        context = core.context_of(r, calls)
+        found = [core.ORPHAN] if context is None else core.secret_words_of(r.content, cfg, context)
+        secret.setdefault(uid, [])
+        secret[uid] += [w for w in found if w not in secret[uid]]
         if uid not in best:
             order.append(uid)
             best[uid] = (r, text)
@@ -84,24 +91,26 @@ def _lines_for_recall(session_id: str) -> list:
             best[uid] = (best[uid][0], text)
     order.sort(key=lambda u: (best[u][0].timestamp or 0.0))
     lines = []
+    cut = 0
     for uid in order:
         r, text = best[uid]
         if r.role == "user":
             last_user = uid
+            cut = len(lines)  # 本文が空で lines に入らない発言でも、ここが今のターンの始まり
         elif r.role == "assistant" and last_user and text.strip() and not r.tool_calls:
             turn_done_after[last_user] = True
         if text.strip():
-            lines.append(core.Line(uid, r.role, r.tool_name or "", float(r.timestamp or 0.0), text))
+            lines.append(core.Line(uid, r.role, r.tool_name or "", float(r.timestamp or 0.0), text, tuple(secret[uid])))
     # 今のターン（最後の本人の発言から後ろ）は探さない。文脈にそのままあるため。
     if last_user and not turn_done_after.get(last_user):
-        cut = next(i for i, ln in enumerate(lines) if ln.uid == last_user)
         lines = lines[:cut]
     return lines
 
 
 def _rows_as_history(rows: list) -> list:
     return [{"message_uid": r.message_uid, "role": r.role, "content": r.content, "timestamp": r.timestamp,
-             "_compressed_summary": r.compressed_summary} for r in rows]
+             "_compressed_summary": r.compressed_summary, "tool_name": getattr(r, "tool_name", None),
+             "tool_call_id": getattr(r, "tool_call_id", None), "tool_calls": getattr(r, "tool_calls", None)} for r in rows]
 
 
 def register(ctx: Any) -> None:
@@ -151,7 +160,7 @@ def register(ctx: Any) -> None:
             if not session_id:
                 return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
             try:
-                lines = _lines_for_recall(session_id)
+                lines = _lines_for_recall(session_id, cfg)
             except Exception:
                 logger.warning("kohako-hikae: store not readable", exc_info=True)
                 return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)

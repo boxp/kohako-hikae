@@ -111,6 +111,10 @@ class Line:
     tool: str
     ts: float
     text: str
+    secret: tuple = ()  # 規則 E5a: 本文の文面の外（キー・道具の名前・呼び出し・ほかの版）で見つかった秘密の語
+
+
+ORPHAN = "\x00呼び出し不明"  # Line.secret に入れる目印: 呼び出しが見つからない道具の結果（規則 E5a の 5）
 
 
 # ---------------------------------------------------------------- 発言の文
@@ -197,16 +201,80 @@ def _norm(s: str) -> str:
 
 
 def secret_words_in(text: str, cfg: "Config") -> list:
-    """規則 E5・R5: 発言の全文に出てくる秘密の語（設定の順）。英字の大小と全角・半角は区別しない。"""
+    """規則 E5・R5: 文字列に出てくる秘密の語（設定の順）。英字の大小と全角・半角は区別しない。"""
     norm = _norm(text)
     return [w for w in cfg.secret_words if _norm(w) in norm]
 
 
-def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
-    """規則 E1〜E7: 1 件の発言から控えを抜き出す。"""
+_DECODE_DEPTH = 4
+
+
+def _everything(x: Any, depth: int, out: list) -> None:
+    """規則 E5a: 値が持つ文字を全部 out に足す（辞書のキーも。JSON として読める文字列は中も）。"""
+    if isinstance(x, str):
+        out.append(strip_own_block(x))
+        head = x.lstrip()[:1]
+        if head and head in "{[" and depth < _DECODE_DEPTH:
+            try:
+                data = json.loads(x)
+            except Exception:
+                return
+            _everything(data, depth + 1, out)
+    elif isinstance(x, dict):
+        for k, v in x.items():
+            _everything(k, depth, out)
+            _everything(v, depth, out)
+    elif isinstance(x, (list, tuple, set, frozenset)):
+        for v in x:
+            _everything(v, depth, out)
+    elif x is not None and not isinstance(x, (bool, int, float)):
+        _everything(vars(x) if hasattr(x, "__dict__") else repr(x), depth, out)  # 知らない形は、探す範囲に入れる側へ倒す
+
+
+def secret_words_of(content: Any, cfg: "Config", context: Iterable = ()) -> list:
+    """規則 E5a: 発言の全体（本文の生の形・JSON のキーと中の文字列・context）に出てくる秘密の語。
+    context は、道具の名前・その発言の道具の呼び出し・その結果を生んだ呼び出し。"""
+    out: list = []
+    _everything(content, 0, out)
+    _everything(list(context), 0, out)
+    return secret_words_in("\n".join(out), cfg)
+
+
+def _field(m: Any, name: str) -> Any:
+    return m.get(name) if isinstance(m, dict) else getattr(m, name, None)
+
+
+def call_index(messages: Iterable) -> dict:
+    """道具の呼び出しの ID → その呼び出し（名前と引数を含む元の形）。"""
+    calls: dict = {}
+    for m in messages or ():
+        for c in (_field(m, "tool_calls") or ()):
+            for key in ("id", "call_id"):
+                cid = _field(c, key)
+                if isinstance(cid, str) and cid:
+                    calls.setdefault(cid, c)
+    return calls
+
+
+def context_of(m: Any, calls: dict) -> Optional[tuple]:
+    """規則 E5a の 3〜5: 本文のほかに、秘密の語を探すもの。
+    呼び出しの ID があるのに呼び出しが見つからない道具の結果は None（全体が見えないので、何も取らない・返さない）。"""
+    ctx = [_field(m, "name"), _field(m, "tool_name"), _field(m, "tool_calls")]
+    if _field(m, "role") == "tool":
+        cid = _field(m, "tool_call_id")
+        if cid:
+            if cid not in calls:
+                return None
+            ctx.append(calls[cid])
+    return tuple(ctx)
+
+
+def extract(role: str, content: Any, cfg: Config, context: Iterable = ()) -> list[Obs]:
+    """規則 E1〜E7: 1 件の発言から控えを抜き出す。context は規則 E5a の 3〜5（context_of の結果）。"""
     text = strip_own_block(flatten(role, content))
     # 規則 E5: 秘密の語を 1 つでも含む発言からは、値を一切取らない（値の書かれ方を形で当てない）
-    words = secret_words_in(text, cfg)
+    # 規則 E5a: 語は、抜き出し用の文面ではなく、発言の全体で探す
+    words = secret_words_of(content, cfg, context)
     if words:
         return [Obs("秘密", w, "", seq=0) for w in words]
     if role == "tool" and len(text) > 2 * cfg.tool_scan_chars:
@@ -242,13 +310,19 @@ def extract(role: str, content: Any, cfg: Config) -> list[Obs]:
     return out
 
 
-def mask_secrets(text: str, cfg: Config) -> str:
-    """規則 R5: 秘密の語を 1 つでも含む発言は、本文を返さず 1 行の断り書きにする。含まなければそのまま。"""
-    words = secret_words_in(text, cfg)
+def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
+    """規則 R5: 秘密の語を 1 つでも含む発言は、本文を返さず 1 行の断り書きにする。含まなければそのまま。
+    found は、本文の文面の外で見つかった語（Line.secret）。"""
+    found = tuple(found)
+    size = len(text.encode("utf-8"))
+    if ORPHAN in found:
+        return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
+    here = set(secret_words_in(text, cfg)) | set(found)
+    words = [w for w in cfg.secret_words if w in here] + sorted(here - set(cfg.secret_words))
     if not words:
         return text
     return ("［伏せ: 秘密の語" + "、".join(f"「{w}」" for w in words)
-            + f"を含む発言のため、本文（{len(text.encode('utf-8'))} byte）は返さない］")
+            + f"を含む発言のため、本文（{size} byte）は返さない］")
 
 
 # ---------------------------------------------------------------- 保存
@@ -339,6 +413,7 @@ class Store:
         """履歴の末尾を調べて控えに足す。何度呼んでも、どの順で呼んでも同じ行になる。"""
         n = 0
         now = time.time()
+        calls = call_index(m for m in (history or []) if isinstance(m, dict))  # 末尾だけでなく、渡された履歴の全部から
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             for m in (history or [])[-self.cfg.scan_tail:]:
@@ -353,7 +428,10 @@ class Store:
                     continue
                 ts = m.get("timestamp")
                 has_ts = isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                for o in extract(role, content, self.cfg):
+                context = context_of(m, calls)
+                if context is None:  # 規則 E5a の 5: 呼び出しが見つからない道具の結果からは取らない
+                    continue
+                for o in extract(role, content, self.cfg, context):
                     n += 1
                     self._upsert(conversation_id, o, str(uid), float(ts) if has_ts else None, now)
             if n:
@@ -515,8 +593,8 @@ def _when(ts: float) -> str:
         return ""
 
 
-def _shown(text: str, cfg: Config) -> str:
-    return mask_secrets(text, cfg) if cfg.recall_redact else text
+def _shown(text: str, cfg: Config, found: Iterable = ()) -> str:
+    return mask_secrets(text, cfg, found) if cfg.recall_redact else text
 
 
 def _snippet(raw: bytes, shown: bytes, at: int, cfg: Config) -> str:
@@ -567,7 +645,7 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     results = []
     for _hit, _share, _idx, ln, raw, at in picked[:limit]:
         text = raw.decode("utf-8")
-        shown = _shown(text, cfg)
+        shown = _shown(text, cfg, ln.secret)
         # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
         snippet = shown if shown != text else _snippet(raw, raw, at, cfg)
         results.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
@@ -599,7 +677,7 @@ def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: in
     span = lines[max(0, i - around): i + around + 1]
     chunks = []
     for ln in span:
-        shown = _shown(strip_own_block(ln.text), cfg).encode("utf-8")
+        shown = _shown(strip_own_block(ln.text), cfg, ln.secret).encode("utf-8")
         chunks.append((ln, shown))
     total = sum(len(b) for _, b in chunks)
     pages = max(1, -(-total // cfg.page_bytes))
