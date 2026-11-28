@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import math
@@ -123,7 +124,9 @@ class Line:
 ORPHAN = "\x00呼び出し不明"  # Line.secret に入れる目印: 呼び出しを確かめられない道具の結果（規則 E5a の 5）
 UNREADABLE = "\x01読めない形"  # 秘密の語の代わりに入る目印: 最後まで読めなかった発言（規則 E5a の 2）。秘密と同じに扱う
 OWN_BLOCK = "\x01控えの塊"  # 目印: 本文に、控えの塊の始まり・終わりの文字列がある発言（規則 E7）。秘密と同じに扱う
-_MARKERS = (ORPHAN, UNREADABLE, OWN_BLOCK)
+MIXED = "\x01版の食い違い"  # 目印: 同じ ID の版の身元（役割・呼び出しの ID）が食い違う発言（規則 S9 の b）。秘密と同じに扱う
+RECALL_COPY = "\x01recall の結果"  # 目印: どれかの版が recall 自身の過去の結果だった発言（規則 S9 の a）。どの版からも取らない
+_MARKERS = (ORPHAN, UNREADABLE, OWN_BLOCK, MIXED, RECALL_COPY)
 ROLES = ("user", "assistant", "tool")
 
 
@@ -422,6 +425,19 @@ def call_names(found: Iterable) -> list:
         name = _field(c, "name")
         if isinstance(name, str) and name:
             names.append(name)
+        # 規則 S9 の a: 後読みの道具の入口（名前が tool_call、引数の calls に本当の呼び出しが並ぶ）の中の名前も数える
+        args = _field(c, "arguments")
+        if isinstance(args, str):
+            if "calls" not in args:  # 長い引数を、結果ごとに読み直さない
+                args = None
+            else:
+                try:
+                    args = json.loads(args)
+                except (ValueError, RecursionError):
+                    args = None
+        inner = _field(args, "calls") if isinstance(args, dict) else None
+        for x in (inner if isinstance(inner, (list, tuple)) else ()):
+            walk(x, depth + 1)
         walk(_field(c, "function"), depth + 1)
 
     for c in found or ():
@@ -434,12 +450,32 @@ def is_recall_name(name: Any) -> bool:
     return isinstance(name, str) and _norm(name).strip() == "recall"
 
 
-def is_recall_result(m: Any, calls: dict) -> bool:
+def is_recall_result(m: Any, calls: dict, cache: Optional[dict] = None) -> bool:
     """規則 R1・S8: この道具の結果は、recall 自身の過去の結果か（道具の名前か、その結果を生んだ呼び出しの名前で見分ける）。
     控えの側（取らない）と recall の側（探さない・開かない）で同じ見分け方をする。"""
+    if any(is_recall_name(n) for n in (_field(m, "tool_name"), _field(m, "name"))):
+        return True
     cid = _field(m, "tool_call_id")
-    names = [_field(m, "tool_name"), _field(m, "name")] + call_names(calls.get(cid) if isinstance(cid, str) and cid else ())
-    return any(is_recall_name(n) for n in names)
+    found = calls.get(cid) if isinstance(cid, str) and cid else None
+    if not found:
+        return False
+    key = ("recall", id(found))  # 同じ呼び出しの並びは 1 回だけ調べる（_words_of_part と同じ理由）
+    if cache is not None and key in cache:
+        return cache[key][1]
+    answer = any(is_recall_name(n) for n in call_names(found))
+    if cache is not None:
+        cache[key] = (found, answer)
+    return answer
+
+
+def identity_of(m: Any) -> tuple:
+    """規則 S9 の b: 発言の版の「身元」＝役割と、道具の結果ならその呼び出しの ID（文字列でない・空は「無し」）。
+    同じ ID の発言の版は、身元が同じでなければならない。控えの側と recall の側で同じ決め方をする。
+    呼び出しの ID は、そのままではなく hash にして返す（控えのファイルに書くため。ID は語の検査の範囲の外なので、文面を残さない）。"""
+    role = _field(m, "role")
+    cid = _field(m, "tool_call_id") if role == "tool" else None
+    call = hashlib.sha256(cid.encode("utf-8", "replace")).hexdigest()[:32] if isinstance(cid, str) and cid else ""
+    return (role if role in ROLES else "", call)
 
 
 def own_context(m: Any) -> tuple:
@@ -525,6 +561,10 @@ def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
         return f"［伏せ: 最後まで読めない形の発言のため、本文（{size} byte）は返さない］"
     if OWN_BLOCK in marks:
         return f"［伏せ: 控えの塊の文面を含む発言のため、本文（{size} byte）は返さない］"
+    if MIXED in marks:
+        return f"［伏せ: 版によって役割や呼び出しが食い違う発言のため、本文（{size} byte）は返さない］"
+    if RECALL_COPY in marks:
+        return f"［伏せ: recall の過去の結果を含む発言のため、本文（{size} byte）は返さない］"
     return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
 
 
@@ -543,22 +583,28 @@ CREATE INDEX IF NOT EXISTS taint_uid ON taint(uid);
 CREATE TABLE IF NOT EXISTS mark(
   conversation_id TEXT PRIMARY KEY, pending INTEGER NOT NULL, compactions INTEGER NOT NULL, injections INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS alias(session_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS seen(uid TEXT PRIMARY KEY, role TEXT NOT NULL, call TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS todo(name TEXT PRIMARY KEY, n INTEGER NOT NULL, done INTEGER NOT NULL) WITHOUT ROWID;
 CREATE VIEW IF NOT EXISTS hikae AS
   SELECT DISTINCT conversation_id, kind, label, value FROM obs
-  UNION ALL SELECT DISTINCT conversation_id, '秘密', word, '' FROM taint WHERE unicode(word) > 1;
+  UNION ALL SELECT DISTINCT conversation_id, '秘密', word, '' FROM taint WHERE unicode(word) > 1
+    AND uid NOT IN (SELECT uid FROM taint WHERE word = char(1) || 'recall の結果');
 """
 # obs   = 「どの発言から、どの値を取ったか」。控えの行（hikae）は保存しない。印の無い発言の obs を値ごとにまとめて作る。
 # taint = 秘密の印（規則 S6）。発言ごと。付いたら消さない。印を付ける時、その発言の obs は全部消す。
 #         印は発言の ID（uid）だけで引く。conversation_id は「どの会話の添える文に記載ありと書くか」のためだけ。
+# seen  = 発言を初めて読んだ時の「身元」（規則 S9 の b。役割と、道具の結果の呼び出しの ID）。値や本文は入れない。
+#         後で読んだ版の身元が違えば、その発言に MIXED の印を付ける。行は消さない（上限で会話ごと捨てる時も）。
 # todo  = 「詰め直しが要る」の記録（規則 S6b）。n = 新しい印を付けた書き込みの通し番号、done = どの番号まで詰め直したか。
 #         n > done の間が「要る」。どちらも増えるだけ（行を消して作り直すと、複数の process の間で番号が重なって見落とすため）。
 
-SCHEMA_VERSION = 4  # 表の形を変えたら上げる。違う版のファイルは使わず、消しもしない（規則 F3）。
+SCHEMA_VERSION = 5  # 表の形を変えたら上げる。違う版のファイルは使わず、消しもしない（規則 F3）。
 # 注意: 次に形を変える時は、taint（秘密の印）を新しい形へ引き継ぐ道を作ること。作り直すと印を失う。
-_TABLES = {("table", "obs"), ("table", "taint"), ("table", "mark"), ("table", "alias"), ("table", "todo"), ("view", "hikae")}
+_TABLES = {("table", "obs"), ("table", "taint"), ("table", "mark"), ("table", "alias"), ("table", "todo"), ("table", "seen"),
+           ("view", "hikae")}
 # 版 4（規則 S6b）: WAL をやめ、消した中身を 0 で上書きし、新しい印の後に詰め直す。版 3 までのファイルは WAL と
 # 上書きなしで書かれていて、消した値が残っていることがあるので、引き継がない（F3 で止まる）。
+# 版 5（規則 S9）: 表 seen を足した。版 4 のファイルは、どの発言をどの身元で読んだかを覚えていないので、引き継がない。
 _READONLY_ROLLBACK = getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776)
 GUARD_SUFFIX = ".guard"  # 目印のファイル: 「この場所に、印の入った控えのファイルを作ったことがある」
 
@@ -829,16 +875,28 @@ class Store:
         if not_a_message(role, content, m.get("_compressed_summary")):
             return 0  # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（recall と同じ決め方）
         t = _finite_ts(m.get("timestamp"))
+        # 規則 S9: 「取らない」の理由は、この版だけでなく発言（uid）に残す。下の 3 つの理由は、どれも消えない印になる。
+        # ここに「この版は取らない」だけで終わる理由（印を付けずに return）を足さないこと。足してよいのは E5a の 5 だけ（下の注）
+        marks: list = []
+        ident = identity_of(m)
+        known = self.conn.execute("SELECT role, call FROM seen WHERE uid=?", (uid,)).fetchone()
+        if known is None:
+            self.conn.execute("INSERT INTO seen VALUES(?,?,?)", (uid,) + ident)
+        elif tuple(known) != ident:
+            marks.append(MIXED)  # 規則 S9 の b: 前に読んだ版と身元が食い違う
         context = context_of(m, calls)
         found = extract(role, content, self.cfg, own_context(m) if context is None else context, getattr(self, "_context_cache", None))
-        words = [o.label for o in found if o.kind == "秘密"]
-        if words:  # 規則 S6: この版に秘密の語がある
-            self._taint(conv, uid, words, t, now)
-            return len(words)
-        if context is None:  # 規則 E5a の 5: 呼び出しを確かめられない道具の結果からは取らない
+        marks += [o.label for o in found if o.kind == "秘密"]  # 規則 S6: この版に秘密の語がある
+        if role == "tool" and is_recall_result(m, calls, getattr(self, "_context_cache", None)):
+            marks.append(RECALL_COPY)  # 規則 S8・S9 の a: recall 自身の過去の結果（ほかの発言の原文の写し）。どの版からも取らない
+        if marks:
+            self._taint(conv, uid, marks, t, now)
+            return len(marks)
+        if context is None:
+            # 規則 E5a の 5: 呼び出しを確かめられない道具の結果からは取らない。これだけは版ごと（印にしない）:
+            # 保管の末尾の読み取りでは、先頭の道具の結果の呼び出しが範囲の外にあるのがふつうのため。
+            # 同じ身元（同じ呼び出しの ID）の版しか値を取れないので（上の MIXED）、確かめられた回の語の検査が効いている
             return 0
-        if role == "tool" and is_recall_result(m, calls):
-            return 0  # 規則 S8: recall 自身の過去の結果（ほかの発言の原文の写し）からは取らない
         if self.conn.execute("SELECT 1 FROM taint WHERE uid=? LIMIT 1", (uid,)).fetchone():
             return 0  # 規則 S6: 印の付いた発言からは、どの版を読んでも取らない
         for o in found:
@@ -920,9 +978,11 @@ class Store:
         return out
 
     def tainted_uids(self, conversation_id: str) -> list:
-        """秘密の印が付いた発言（規則 S6）。"""
+        """秘密の印が付いた発言（規則 S6）。添える文の「伏せた発言: N 件」の数。"""
+        # 規則 S9 の c: 「recall の結果」の印が付いた発言は数えない（もともと控えにも recall にも出ないもの。ほかの印があっても）
         return [r[0] for r in self.conn.execute(
-            "SELECT DISTINCT uid FROM taint WHERE conversation_id=? ORDER BY uid", (conversation_id,))]
+            "SELECT DISTINCT uid FROM taint WHERE conversation_id=? AND uid NOT IN (SELECT uid FROM taint WHERE word=?) "
+            "ORDER BY uid", (conversation_id, RECALL_COPY))]
 
     def rows(self, conversation_id: str) -> list[Row]:
         """控えの行。保存してある行ではなく、発言ごとの記録（印の付いた発言の分は scan が消してある）を値ごとにまとめる。
@@ -937,7 +997,10 @@ class Store:
             first, last = min(timed), max(timed)
             out.append(Row(k, l, v, first[1], first[0], last[1], last[0], any(x[3] for x in items), last[4], first[5]))
         marks: dict = {}
-        for word, uid, ts in self.conn.execute("SELECT word, uid, ts FROM taint WHERE conversation_id=?", (conversation_id,)):
+        # 規則 S9 の c: 「recall の結果」の印が付いた発言の語は、行にしない（tainted_uids と同じ数え方）
+        for word, uid, ts in self.conn.execute(
+                "SELECT word, uid, ts FROM taint WHERE conversation_id=? AND uid NOT IN (SELECT uid FROM taint WHERE word=?)",
+                (conversation_id, RECALL_COPY)):
             if word not in _MARKERS:
                 marks.setdefault(word, []).append((ts, uid))
         for word, items in marks.items():
@@ -1030,6 +1093,8 @@ class Store:
         left = (len(texts) - len(chosen)) + (len(ids) - n_ids)
         if left:
             lines.append(f"ほか {left} 件は recall で探せる")
+        if len(lines) == 1:
+            return ""  # 規則 M2・S9 の c: 見出しだけ（中身が 1 行も無い）の控えは添えない
         lines.append(BLOCK_CLOSE)
         return "\n".join(lines)
 

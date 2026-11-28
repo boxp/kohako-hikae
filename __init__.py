@@ -78,6 +78,7 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
     from_recall: set = set()
     context_cache: dict = {}
     tool_names: dict = {}
+    idents: dict = {}
     turn_done_after: dict[str, bool] = {}
     last_user: Optional[str] = None
     for r in rows:
@@ -90,13 +91,14 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             if core.not_a_message(r.role, r.content, r.compressed_summary):
                 continue
             text = core.flatten(r.role, r.content)
+            idents.setdefault(uid, set()).add(core.identity_of(r))  # 規則 S9 の b: 読む版の身元
             context = core.context_of(r, calls)
             found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
             if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
                 found = found + [core.ORPHAN]
             if r.role == "tool":
                 names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
-                if core.is_recall_result(r, calls):  # 控えの側と同じ見分け方（規則 S8）
+                if core.is_recall_result(r, calls, context_cache):  # 控えの側と同じ見分け方（規則 S8）
                     from_recall.add(uid)
         except Exception:
             # 規則 S8: 読む途中のどこで失敗しても、その版を読み飛ばさない。その発言は「最後まで読めない形」として伏せる
@@ -106,6 +108,8 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             if any(core.is_recall_name(n) for n in names):
                 from_recall.add(uid)
             tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
+        if len(idents.get(uid, ())) > 1:  # 規則 S9 の b: 同じ ID の版の身元が食い違う発言は伏せる
+            found = found + [core.MIXED]
         secret[uid] += [w for w in found if w not in secret[uid]]
         if uid not in best:
             order.append(uid)
