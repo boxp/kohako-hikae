@@ -211,7 +211,8 @@ class RecallSide(unittest.TestCase):
                 real = getattr(p.mod.core, name)
 
                 def wrapper(*args, _real=real, **kw):
-                    if any(x is text_d or x is t1_d for x in args):
+                    # recall は版を hook と同じ形（辞書）にして判定へ渡す（規則 R10）。その形でも当てる
+                    if any(x is text_d or x is t1_d or (isinstance(x, dict) and x.get("content") is text_d) for x in args):
                         raise RuntimeError("わざと失敗")
                     return _real(*args, **kw)
                 with mock.patch.object(p.mod.core, name, wrapper):

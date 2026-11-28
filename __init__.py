@@ -66,23 +66,32 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
 
 
 def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks: Optional[dict] = None,
-                      seen: Optional[dict] = None) -> list:
+                      seen: Optional[dict] = None, store: Optional[core.Store] = None) -> list:
     """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。
-    marks は控えのファイルの印（規則 S6・S8・S9。発言の ID → 語と目印）。印のある発言は、今読める版に語が無くても伏せる。
-    規則 R8: 返す・返さないの材料は、発言ごとに 1 つ（Line.secret = 控えのファイルの印 ∪ 今の保管の全部の版から付く印）。
-    「recall の結果」もその 1 つで、別の仕組みを持たない。決めるのは core の探す・開く側（core._verdict）。
-    規則 R9: seen を渡すと、発言ごとの印の全部（返さない発言・今のターンの発言・本文が空の発言の分も）を入れて返す。
-    呼ぶ側（recall）は、控えのファイルにまだ無い印を、何かを返す前に控えのファイルへ残す。"""
-    marks = marks or {}
+    規則 R10: 版から印を決める処理は、ここには無い。保管の全部の版を、hook と同じ判定（store.judge → core.judge_version）
+    に通し、控えのファイルが覚えている身元・印と突き合わせて、新しい身元と印を残してから、発言をまとめる。
+    規則 R8: 返す・返さないの材料は、発言ごとに 1 つ（Line.secret = 判定を通した後の控えのファイルの印 ∪ 版ごとのままの
+    「呼び出しを確かめられない」）。決めるのは core の探す・開く側（core._verdict）。
+    store を渡さない時（テストなど）は、その場かぎりの記録（メモリの上）で同じ判定をする。marks はそれに足す印。
+    seen を渡すと、発言ごとの印の全部を入れて返す。"""
     rows = _read_rows(session_id)
-    calls = core.call_index(rows)
     cfg = core.Config() if cfg is None else cfg
+    own = None
+    if store is None:
+        import sqlite3
+        own = sqlite3.connect(":memory:")
+        store = core.Store(own, cfg)
+    try:
+        orphans = store.judge(store.conversation_of(session_id), _rows_as_history(rows))
+        kept = store.marks()
+    finally:
+        if own is not None:
+            own.close()
+    calls = core.call_index(rows)
     best: dict[str, tuple] = {}
-    secret: dict[str, list] = {}  # 規則 E5a・R5: どれか 1 つの版に語があれば、その発言は伏せる
+    secret: dict[str, list] = {}
     order: list[str] = []
-    context_cache: dict = {}
     tool_names: dict = {}
-    idents: dict = {}
     turn_done_after: dict[str, bool] = {}
     last_user: Optional[str] = None
     for r in rows:
@@ -90,35 +99,25 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
         if not uid:
             continue
         uid = core.clean_text(str(uid))  # 控えの側と同じまとめ方（型や字の違う同じ ID を別の発言にしない）
-        names: list = []
+        failed = False
         try:
-            # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（控えの側と同じ決め方）
+            # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（控えの側と同じ関数）
             if core.not_a_message(r.role, r.content, r.compressed_summary):
                 continue
             text = core.flatten(r.role, r.content)
-            idents.setdefault(uid, set()).add(core.identity_of(r))  # 規則 S9 の b: 読む版の身元
-            context = core.context_of(r, calls)
-            found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
-            if not isinstance(r.content, str) or text != r.content:
-                # 規則 R8 の c・R9: 返す文面（整える前）からも語を探す。出口で見つかる語も、ここで印にして残せるようにする
-                found = found + [w for w in core.secret_words_of(text, cfg) if w not in found]
-            if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
-                found = found + [core.ORPHAN]
-            if r.role == "tool":
+            if r.role == "tool":  # 道具の名前の欄（規則 R5b）。印は決めない
                 names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
-                if core.is_recall_result(r, calls, context_cache):  # 控えの側と同じ見分け方（規則 S8）
-                    found = found + [core.RECALL_COPY]
+                tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
         except Exception:
-            # 規則 S8: 読む途中のどこで失敗しても、その版を読み飛ばさない。その発言は「最後まで読めない形」として伏せる
-            text, found = "", [core.UNREADABLE]
-        secret.setdefault(uid, list(marks.get(core.clean_text(str(uid)), ())))
-        if names:  # 規則 R1: どれか 1 つの版が recall の結果なら、その発言は recall の過去の結果
-            if any(core.is_recall_name(n) for n in names):
-                found = found + [core.RECALL_COPY]
-            tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
-        if len(idents.get(uid, ())) > 1:  # 規則 S9 の b: 同じ ID の版の身元が食い違う発言は伏せる
-            found = found + [core.MIXED]
-        secret[uid] += [w for w in found if w not in secret[uid]]
+            # 規則 S8: 読めない版を読み飛ばさない。判定の側（store.judge）が「読めない形」の印を残している。ここでも伏せる側へ
+            text, failed = "", True
+        if uid not in secret:
+            secret[uid] = []
+            for w in list((marks or {}).get(uid, ())) + list(kept.get(uid, ())) + ([core.ORPHAN] if uid in orphans else []):
+                if w not in secret[uid]:
+                    secret[uid].append(w)
+        if failed and core.UNREADABLE not in secret[uid]:
+            secret[uid].append(core.UNREADABLE)
         if uid not in best:
             order.append(uid)
             best[uid] = (r, text)
@@ -137,7 +136,7 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
         elif r.role == "assistant" and last_user and text.strip() and not r.tool_calls:
             turn_done_after[last_user] = True
         # 規則 R1・R8 の b: recall 自身の過去の結果は、どの版の役割・名前でも対象にしない。
-        # 控えのファイルにその印だけが残り、その版が保管から消えていても同じ（secret[uid] は印と今の版の判定を合わせたもの）
+        # 控えのファイルにその印だけが残り、その版が保管から消えていても同じ
         if text.strip() and core.RECALL_COPY not in secret[uid]:
             tool = tool_names.get(uid, "")
             lines.append(core.Line(uid, r.role, tool, float(r.timestamp or 0.0), text, tuple(secret[uid])))
@@ -226,22 +225,20 @@ def register(ctx: Any) -> None:
             if not session_id:
                 return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
             # 規則 R5・R8 の a: 控えのファイルの印は、設定によらず毎回見る。確かめられない時は、何も返さない
-            # 規則 R9: 今の保管の版から見つけた印は、何かを返す前に控えのファイルへ残す（その版が後で保管から消えても
-            # 伏せ続けるため）。残せなかった回は、何も返さない。ここから下で lines を使う前に return・例外で抜けること
+            # 規則 R9・R10: 保管の全部の版を hook と同じ判定に通し、新しい身元と印を控えのファイルへ残してから返す
+            # （その版が後で保管から消えても伏せ続けるため）。残せなかった回は、何も返さない。
+            # ここから下で lines を使う前に return・例外で抜けること
             lines = None
             try:
+                import sqlite3
                 with _open_store(cfg) as store:
-                    marks = store.marks()
-                    seen: dict = {}
                     try:
-                        found = _lines_for_recall(session_id, cfg, marks, seen)
+                        lines = _lines_for_recall(session_id, cfg, store=store)
+                    except (sqlite3.Error, core.ProtectionUnknown):
+                        raise  # 控えのファイルの側の失敗（下の except へ）
                     except Exception:
                         logger.warning("kohako-hikae: store not readable", exc_info=True)
                         return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)
-                    fresh = core.marks_to_keep(seen, marks)
-                    if fresh:
-                        store.keep_marks(store.conversation_of(session_id), fresh)
-                    lines = found
             except core.ProtectionUnknown as e:  # 規則 F3・R6
                 logger.warning("kohako-hikae: recall refused (秘密の印を確かめられない: %s)", e)
                 return json.dumps({"error": "秘密の印を確かめられないので返さない。控えのファイルの確認が要る"}, ensure_ascii=False)

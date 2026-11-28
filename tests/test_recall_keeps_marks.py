@@ -209,47 +209,6 @@ class WhenTheMarkCannotBeKept(unittest.TestCase):
             self.assertEqual(p.recall(query="QQ-4242")["total"], 1)  # ロックが外れた後は通り、印も付く
             self.assertEqual(marks(p).get(T1), ["token"])
 
-    def test_failure_while_writing_returns_nothing(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = plugin(d, BOTH)
-            store_class = p.mod.core.Store  # plugin が読み込んだ core（テストの core とは別の読み込み）
-            original = store_class.keep_marks
-
-            def failing(self, conversation_id, found):
-                raise sqlite3.OperationalError("database is locked")
-            store_class.keep_marks = failing
-            try:
-                self.assertEqual(p.recall(query="QQ-4242"), {"error": BUSY})
-            finally:
-                store_class.keep_marks = original
-
-
-class StoreKeepMarks(unittest.TestCase):
-    def store(self, d):
-        return core.Store(core.open_db(os.path.join(d, "hikae.db")), CFG)
-
-    def test_keep_marks_taints_and_never_removes(self):
-        with tempfile.TemporaryDirectory() as d:
-            store = self.store(d)
-            store.scan("s1", [CALLS, SHORT_HISTORY])
-            self.assertEqual(store.keep_marks("s1", {T1: ["token"]}), 1)
-            self.assertEqual(store.marks(), {T1: ["token"]})
-            self.assertEqual([r.value for r in store.rows("s1") if r.kind != "秘密"], [])
-            self.assertEqual(store.scrub_pending(), 0)
-            self.assertEqual(store.keep_marks("s1", {T1: ["token"]}), 0)   # 同じ印は増えない
-            self.assertEqual(store.keep_marks("s1", {T1: []}), 0)          # 空を渡しても印は消えない
-            self.assertEqual(store.marks(), {T1: ["token"]})
-            store.conn.close()
-
-    def test_orphan_and_non_strings_are_not_stored_as_given(self):
-        with tempfile.TemporaryDirectory() as d:
-            store = self.store(d)
-            store.keep_marks("s1", {"o1aaaaaaaaaaa": [core.ORPHAN], "n1aaaaaaaaaaa": [object()]})
-            got = store.marks()
-            self.assertNotIn("o1aaaaaaaaaaa", got)
-            self.assertEqual(got.get("n1aaaaaaaaaaa"), [core.UNREADABLE])  # 文字列でない印は「読めない形」
-            store.conn.close()
-
 
 if __name__ == "__main__":
     unittest.main()

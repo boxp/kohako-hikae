@@ -540,6 +540,38 @@ def extract(role: str, content: Any, cfg: Config, context: Iterable = (), cache:
     return out
 
 
+@dataclass
+class Judged:
+    """規則 R10: 1 つの版の判定。ident = 身元（S9 の b）、marks = 発言に残す印（秘密の語と目印）、
+    orphan = 呼び出しを確かめられない道具の結果か（E5a の 5。版ごとのまま）、found = 印が無い時に取れる控え。"""
+    ident: tuple
+    marks: list
+    orphan: bool
+    found: list
+
+
+def judge_version(m: Any, calls: dict, cfg: Config, cache: Optional[dict] = None) -> Optional[Judged]:
+    """規則 R10 の a: 1 つの版を読んで決めることは、ここ 1 か所で決める。hook（Store.scan）も recall（Store.judge）も
+    これだけを通る。recall の側に、印を決める別の処理を作らないこと（写しは、片方の記録を見落とす）。
+    読まない版（E7）は None。読めない版は例外（呼ぶ側 Store が「読めない形」の印にする。S8）。ここで握りつぶさない。"""
+    if not isinstance(m, dict):
+        raise TypeError("辞書の形でない発言")
+    role, content = m.get("role"), m.get("content")
+    if not_a_message(role, content, m.get("_compressed_summary")):
+        return None
+    ident = identity_of(m)
+    context = context_of(m, calls)
+    found = extract(role, content, cfg, own_context(m) if context is None else context, cache)
+    marks = [o.label for o in found if o.kind == "秘密"]  # 規則 S6: この版に秘密の語がある（E5c の出口の確認も）
+    text = flatten(role, content)
+    if not isinstance(content, str) or text != content:
+        # 規則 R8 の c・R10 の d: recall が返す文面（整えた形）でも語を探す
+        marks += [w for w in secret_words_of(text, cfg) if w not in marks]
+    if role == "tool" and is_recall_result(m, calls, cache):
+        marks.append(RECALL_COPY)  # 規則 S8・S9 の a: recall 自身の過去の結果。どの版からも取らない
+    return Judged(ident, marks, context is None, [] if marks else found)
+
+
 def secret_marks(text: str, cfg: Config, found: Iterable = ()) -> list:
     """規則 R5: この発言を伏せる理由（秘密の語と目印）。空なら伏せない。found は本文の文面の外で見つかったもの（Line.secret）。"""
     here = set(secret_words_of(text, cfg)) | set(found)  # 返す文面を、別の書き方を戻した形・塊を除いた形でも探す
@@ -565,24 +597,6 @@ def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
     if RECALL_COPY in marks:
         return f"［伏せ: recall の過去の結果を含む発言のため、本文（{size} byte）は返さない］"
     return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
-
-
-def marks_to_keep(found: dict, known: dict) -> dict:
-    """規則 R9: 見つけた印（発言の ID → 語と目印）のうち、控えのファイル（known）にまだ無く、残す決まりのもの。
-    「呼び出しを確かめられない」（ORPHAN）だけは版ごとのままで残さない（規則 S9）。文字列でない印は「読めない形」にする。
-    発言の ID は控えの側と同じ形（文字列にして整えた形）にそろえる。"""
-    out: dict = {}
-    for uid, words in (found or {}).items():
-        uid = clean_text(str(uid))
-        have = set(known.get(uid, ()) or ())
-        keep: list = []
-        for w in (words or ()):
-            w = w if isinstance(w, str) else UNREADABLE
-            if w != ORPHAN and w not in have and w not in keep:
-                keep.append(w)
-        if keep:
-            out[uid] = keep
-    return out
 
 
 # ---------------------------------------------------------------- 保存
@@ -884,41 +898,96 @@ class Store:
         except sqlite3.Error:
             return False
 
-    def _scan_one(self, conv: str, m: Any, uid: str, now: float, calls: dict) -> int:
-        """1 つの版を読む。例外は呼んだ側（scan）が「読めない形」の印に変える（規則 S8）。ここで握りつぶさない。"""
-        if not isinstance(m, dict):
-            raise TypeError("辞書の形でない発言")
-        role, content = m.get("role"), m.get("content")
-        if not_a_message(role, content, m.get("_compressed_summary")):
-            return 0  # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（recall と同じ決め方）
-        t = _finite_ts(m.get("timestamp"))
-        # 規則 S9: 「取らない」の理由は、この版だけでなく発言（uid）に残す。下の 3 つの理由は、どれも消えない印になる。
-        # ここに「この版は取らない」だけで終わる理由（印を付けずに return）を足さないこと。足してよいのは E5a の 5 だけ（下の注）
-        marks: list = []
-        ident = identity_of(m)
+    def _judge_one(self, conv: str, m: Any, uid: str, now: float, calls: dict) -> Optional[tuple]:
+        """規則 R10 の a: 1 つの版の判定（core.judge_version）を控えのファイルの記録と突き合わせ、新しい身元と印を残す。
+        hook（scan）も recall（judge）もここだけを通る。返すのは (この発言に付いた印, 判定)。読まない版は None。
+        例外は呼んだ側が「読めない形」の印に変える（規則 S8）。ここで握りつぶさない。
+        規則 S9: 「取らない」の理由は、この版だけでなく発言（uid）に残す。ここに「この版は取らない」だけで終わる理由
+        （印を付けずに済ます）を足さないこと。版ごとのままでよいのは E5a の 5（Judged.orphan）だけ。"""
+        j = judge_version(m, calls, self.cfg, getattr(self, "_context_cache", None))
+        if j is None:
+            return None  # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす
+        marks = list(j.marks)
         known = self.conn.execute("SELECT role, call FROM seen WHERE uid=?", (uid,)).fetchone()
         if known is None:
-            self.conn.execute("INSERT INTO seen VALUES(?,?,?)", (uid,) + ident)
-        elif tuple(known) != ident:
-            marks.append(MIXED)  # 規則 S9 の b: 前に読んだ版と身元が食い違う
-        context = context_of(m, calls)
-        found = extract(role, content, self.cfg, own_context(m) if context is None else context, getattr(self, "_context_cache", None))
-        marks += [o.label for o in found if o.kind == "秘密"]  # 規則 S6: この版に秘密の語がある
-        if role == "tool" and is_recall_result(m, calls, getattr(self, "_context_cache", None)):
-            marks.append(RECALL_COPY)  # 規則 S8・S9 の a: recall 自身の過去の結果（ほかの発言の原文の写し）。どの版からも取らない
+            self.conn.execute("INSERT INTO seen VALUES(?,?,?)", (uid,) + j.ident)
+        elif tuple(known) != j.ident:
+            marks.insert(0, MIXED)  # 規則 S9 の b: 前に読んだ版（hook が読んだ版でも recall が読んだ版でも）と身元が食い違う
         if marks:
-            self._taint(conv, uid, marks, t, now)
+            self._taint_new(conv, uid, marks, _finite_ts(m.get("timestamp")), now)
+        return marks, j
+
+    def _taint_new(self, conv: str, uid: str, words: list, t: Optional[float], now: float) -> None:
+        """印を付ける（_taint）。足す印も消す記録も無い時は、控えのファイルに触らない（結果は同じ。規則 R9: 書かない）。"""
+        # 印の行は会話ごと（V3 の「伏せた発言: N 件」はその会話の行を数える）。同じ発言でも、この会話の行が無ければ足す
+        have = {r[0] for r in self.conn.execute("SELECT word FROM taint WHERE conversation_id=? AND uid=?", (conv, uid))}
+        if any(w not in have for w in words) or self.conn.execute("SELECT 1 FROM obs WHERE uid=? LIMIT 1", (uid,)).fetchone():
+            self._taint(conv, uid, words, t, now)
+
+    def _scan_one(self, conv: str, m: Any, uid: str, now: float, calls: dict) -> int:
+        """1 つの版を読んで、印を残し、印が無ければ控えを取る。判定は _judge_one（recall と同じ所）。"""
+        judged = self._judge_one(conv, m, uid, now, calls)
+        if judged is None:
+            return 0
+        marks, j = judged
+        if marks:
             return len(marks)
-        if context is None:
+        if j.orphan:
             # 規則 E5a の 5: 呼び出しを確かめられない道具の結果からは取らない。これだけは版ごと（印にしない）:
             # 保管の末尾の読み取りでは、先頭の道具の結果の呼び出しが範囲の外にあるのがふつうのため。
-            # 同じ身元（同じ呼び出しの ID）の版しか値を取れないので（上の MIXED）、確かめられた回の語の検査が効いている
+            # 同じ身元（同じ呼び出しの ID）の版しか値を取れないので（MIXED）、確かめられた回の語の検査が効いている
             return 0
         if self.conn.execute("SELECT 1 FROM taint WHERE uid=? LIMIT 1", (uid,)).fetchone():
             return 0  # 規則 S6: 印の付いた発言からは、どの版を読んでも取らない
-        for o in found:
+        t = _finite_ts(m.get("timestamp"))
+        for o in j.found:
             self._upsert(conv, o, uid, t, now)
-        return len(found)
+        return len(j.found)
+
+    def judge(self, conversation_id: str, history: list) -> set:
+        """規則 R10 の b: recall の読み方。渡された全部の版を、hook と同じ判定（_judge_one）に通し、新しい身元と印を残す。
+        控えは取らない。返すのは、呼び出しを確かめられない道具の結果の版があった発言の ID（版ごとのまま。印にしない）。
+        新しい身元も印も無い時は、控えのファイルに書かない（読むだけの取引のまま終わる）。
+        書けなかった時は SQLite の例外をそのまま上げる（呼ぶ側は何も返さない。規則 R9）。"""
+        try:
+            # まず読むだけの取引で始める（残すものが無い回は、ほかの接続が書いている間も通る）
+            orphans = self._judge_all(conversation_id, history, "BEGIN")
+        except sqlite3.OperationalError:
+            # 読みから書きへ上がる所で、ほかの接続の書き込みとぶつかった（SQLite は待たずに断る）。
+            # 書く取引で最初からやり直す（こちらは待つ。待ち切れた時だけ失敗する。規則 R9・R10 の e）
+            orphans = self._judge_all(conversation_id, history, "BEGIN IMMEDIATE")
+        self.scrub()  # 規則 S6b
+        return orphans
+
+    def _judge_all(self, conversation_id: str, history: list, begin: str) -> set:
+        now = time.time()
+        calls = call_index(m for m in (history or []) if isinstance(m, dict))
+        self._context_cache = {}
+        orphans: set = set()
+        self.conn.execute(begin)
+        try:
+            for m in (history or []):
+                uid = _field(m, "message_uid")
+                if not uid:  # 規則 E7: ID の無い発言は、どの記録とも結び付かない（recall も返さない）
+                    continue
+                uid = clean_text(str(uid))
+                # 規則 S8: 版を読む途中のどこで失敗しても、読み飛ばさない（scan と同じ）
+                self.conn.execute("SAVEPOINT one_message")
+                try:
+                    judged = self._judge_one(conversation_id, m, uid, now, calls)
+                    if judged is not None and judged[1].orphan:
+                        orphans.add(uid)
+                except sqlite3.Error:
+                    raise
+                except Exception:
+                    self.conn.execute("ROLLBACK TO one_message")
+                    self._taint_new(conversation_id, uid, [UNREADABLE], _safe_ts(m), now)
+                self.conn.execute("RELEASE one_message")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return orphans
 
     def _taint(self, conv: str, uid: str, words: Iterable, t: Optional[float], now: float) -> None:
         """規則 S6: 印を付け、この発言から前に取ったものを全部消す（どの会話の ID で取ったものも）。"""
@@ -986,31 +1055,6 @@ class Store:
             for table in ("obs", "mark"):  # taint（秘密の印）は残す。消すと、後で語の無い版を読んだ時に値が入る
                 self.conn.execute(f"DELETE FROM {table} WHERE conversation_id=?", (victim[0],))
             self.conn.execute("DELETE FROM alias WHERE conversation_id=?", (victim[0],))
-
-    def keep_marks(self, conversation_id: str, found: dict) -> int:
-        """規則 R9: recall が今の保管の版から見つけた印（発言の ID → 語と目印）を残す。返すのは新しく付けた印の数。
-        hook が印を付ける時と同じ所（_taint）を通す: 消えない・その発言から前に取った値を消す・詰め直す（S6・S6b）。
-        印を消す・減らすことはしない。書けなかった時は SQLite の例外をそのまま上げる（呼ぶ側は何も返さない）。"""
-        todo = [(uid, words) for uid, words in marks_to_keep(found, {}).items()]
-        if not todo:
-            return 0
-        now = time.time()
-        new = 0
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            for uid, words in todo:
-                have = {r[0] for r in self.conn.execute("SELECT word FROM taint WHERE uid=?", (uid,))}
-                fresh = [w for w in words if w not in have]
-                if fresh:
-                    self._taint(conversation_id, uid, fresh, None, now)
-                    new += len(fresh)
-            self.conn.execute("COMMIT")
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-        if new:
-            self.scrub()  # 規則 S6b
-        return new
 
     def marks(self) -> dict:
         """規則 S6・R5: 秘密の印の全部（発言の ID → 語と目印）。会話の ID によらない。recall が伏せる発言を決めるのに使う。"""
