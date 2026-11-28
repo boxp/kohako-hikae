@@ -38,8 +38,8 @@ def replay(ops):
             else:
                 id_line = re.search(r"^ID: (.*)$", text, re.M)
                 got = "".join(k for k, v in KEYS.items() if id_line and v in id_line.group(1))
-                outs.append(got + ("X" if re.search(r"^秘密: 「token」", text, re.M) else ""))
-                assert "token も" not in text
+                outs.append(got + ("X" if re.search(r"^伏せた発言: ", text, re.M) else ""))
+                assert "token" not in text  # 規則 V3: 添える文に秘密の語は書かない
         elif op[0] == "X":
             store.scan("c", [SECRET_VERSIONS[int(op[1])]])
         else:

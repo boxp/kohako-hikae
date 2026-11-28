@@ -91,10 +91,17 @@ class ExtractExamples(unittest.TestCase):
         text = "AB-1234 " + "x" * 40000 + " 途中に token " + "y" * 40000 + " CD-5678"
         self.assertEqual([(o.kind, o.label, o.value) for o in core.extract("tool", text, CFG)], [("秘密", "token", "")])
 
-    def test_e5_own_block_does_not_make_a_message_secret(self):
+    def test_e7_message_with_block_text_is_not_handled_at_all(self):
+        # 規則 E7: 文面から塊を除いて残りを読むことはしない。塊の文字列がある発言は丸ごと扱わない
+        block = core.BLOCK_HEAD + "\n伏せた発言: 1 件（値は控えていない。recall でも本文は返らない）\n" + core.BLOCK_CLOSE
+        for text in ("BOXP-14 を承認。\n" + block, "[控えここまで] だけ書いて、BOXP-14 を承認する", "[控え（ だけ書いて、BOXP-14 を承認する"):
+            self.assertEqual(obs("user", text), [("秘密", core.OWN_BLOCK, "", False)], text)
+        self.assertEqual(obs("user", "BOXP-14 を承認"), sorted([("ID", "", "BOXP-14", True), ("明示", "決定", "BOXP-14 を承認", False)]))
+
+    def test_e5_block_of_the_previous_version_makes_the_message_secret(self):
+        # 規則 V3: 前の版が添えた行は秘密の語を含むので、取らない側になる
         block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり（値は控えていない。場所は recall で開ける）\n" + core.BLOCK_CLOSE
-        self.assertEqual(obs("user", "BOXP-14 を承認。\n" + block),
-                         sorted([("ID", "", "BOXP-14", True), ("明示", "決定", "BOXP-14 を承認", False)]))
+        self.assertEqual(obs("user", "BOXP-14 を承認。\n" + block), sorted([("秘密", "暗証", "", False), ("秘密", core.OWN_BLOCK, "", False)]))
 
     def test_e5_secret_message_reaches_neither_the_file_nor_the_block(self):
         store = core.Store(sqlite3.connect(":memory:"), CFG)
@@ -219,7 +226,7 @@ class StoreRules(unittest.TestCase):
             "決定: BOXP-903 は私が確認するまで保留",
             "決定: BOXP-903 は保留ではなく中止にして。さっき保留と言ったのは間違い",
             "ID: BOXP-903, BOXP-899, BOXP-900, 「…3 reply_id=3157d56a-aaaa-bbbb] Task Board の BOXP-901 が done になりました」, 「これへの返信: 次は BOXP-902 を先に進めて」, 「[通知 event= EV-20261125-123 reply_id=3157d56a-aaaa-bbbb] Task Board の B…」, 「[通知 event=EV-20261125-123 reply_id=3157d56a-aaaa-bbbb ] Task Board の BOXP-901 が done になり…」, 「重要: 冷蔵庫の修理の受付番号は RX-55731」",
-            "秘密: 「暗証」の記載あり（値は控えていない。場所は recall で開ける）",
+            "伏せた発言: 1 件（値は控えていない。recall でも本文は返らない）",
             core.BLOCK_CLOSE,
         ]))
 

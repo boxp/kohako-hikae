@@ -63,28 +63,42 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
         return list(reader.messages.read_transcript(session_id, request))
 
 
-def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None) -> list:
-    """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。"""
+def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks: Optional[dict] = None) -> list:
+    """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。
+    marks は控えのファイルの秘密の印（規則 S6。発言の ID → 語）。印のある発言は、今読める版に語が無くても伏せる。"""
+    marks = marks or {}
     rows = _read_rows(session_id)
     calls = core.call_index(rows)
     cfg = core.Config() if cfg is None else cfg
     best: dict[str, tuple] = {}
     secret: dict[str, list] = {}  # 規則 E5a・R5: どれか 1 つの版に語があれば、その発言は伏せる
     order: list[str] = []
+    from_recall: set = set()
+    context_cache: dict = {}
+    tool_names: dict = {}
     turn_done_after: dict[str, bool] = {}
     last_user: Optional[str] = None
     for r in rows:
         uid = r.message_uid
-        if not uid or r.role not in ("user", "assistant", "tool") or r.compressed_summary:
+        if not uid:
+            continue
+        try:
+            skip = core.not_a_message(r.role, r.content, r.compressed_summary)
+        except Exception:
+            skip = True
+        if skip:  # 規則 E7: 要約の版・ほかの役割の版は読まない（控えの側と同じ決め方）
             continue
         text = core.flatten(r.role, r.content)
-        if isinstance(text, str) and text.lstrip().startswith(core.SUMMARY_PREFIX):
-            continue
         context = core.context_of(r, calls)
-        found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context)
+        found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
         if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
             found = found + [core.ORPHAN]
-        secret.setdefault(uid, [])
+        secret.setdefault(uid, list(marks.get(core.clean_text(str(uid)), ())))
+        if r.role == "tool":  # 規則 R1: どれか 1 つの版が recall の結果なら、その発言は recall の過去の結果
+            names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
+            if any(core.is_recall_name(n) for n in names):
+                from_recall.add(uid)
+            tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
         secret[uid] += [w for w in found if w not in secret[uid]]
         if uid not in best:
             order.append(uid)
@@ -101,8 +115,9 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None) -> lis
             cut = len(lines)  # 本文が空で lines に入らない発言でも、ここが今のターンの始まり
         elif r.role == "assistant" and last_user and text.strip() and not r.tool_calls:
             turn_done_after[last_user] = True
-        if text.strip():
-            lines.append(core.Line(uid, r.role, r.tool_name or "", float(r.timestamp or 0.0), text, tuple(secret[uid])))
+        if text.strip() and uid not in from_recall:  # 規則 R1: recall 自身の過去の結果は、どの版の役割・名前でも対象にしない
+            tool = tool_names.get(uid, "")
+            lines.append(core.Line(uid, r.role, tool, float(r.timestamp or 0.0), text, tuple(secret[uid])))
     # 今のターン（最後の本人の発言から後ろ）は探さない。文脈にそのままあるため。
     if last_user and not turn_done_after.get(last_user):
         lines = lines[:cut]
@@ -161,8 +176,16 @@ def register(ctx: Any) -> None:
             args = args or {}
             if not session_id:
                 return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
+            marks: dict = {}
+            if cfg.recall_redact:  # 規則 R5: 秘密の印を確かめられない時は、何も返さない
+                try:
+                    with _open_store(cfg) as store:
+                        marks = store.marks()
+                except Exception:
+                    logger.warning("kohako-hikae: marks not readable", exc_info=True)
+                    return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
             try:
-                lines = _lines_for_recall(session_id, cfg)
+                lines = _lines_for_recall(session_id, cfg, marks)
             except Exception:
                 logger.warning("kohako-hikae: store not readable", exc_info=True)
                 return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)

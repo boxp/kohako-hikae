@@ -86,11 +86,10 @@ class WholeMessageExtract(unittest.TestCase):
         self.assertEqual(scanned(history)[0], [("ID", "", "RX-55731")])
         self.assertEqual(scanned([m("t5", "tool", TOOL5_PLAIN, 2.0)])[0], [])  # 例 6q: 呼び出しの ID が無ければ取らない
 
-    def test_own_block_in_a_part_does_not_make_a_message_secret(self):
-        block = core.BLOCK_HEAD + "\n秘密: 「暗証」の記載あり（値は控えていない。場所は recall で開ける）\n" + core.BLOCK_CLOSE
+    def test_block_text_in_a_part_makes_the_message_unhandled(self):
+        block = core.BLOCK_HEAD + "\\n伏せた発言: 1 件（値は控えていない。recall でも本文は返らない）\\n" + core.BLOCK_CLOSE
         rows, _ = scanned([m("u1", "user", [{"type": "text", "text": "BOXP-14 を承認。\n" + block}], 1.0)])
-        self.assertIn(("ID", "", "BOXP-14"), rows)
-        self.assertNotIn("秘密", [r[0] for r in rows])
+        self.assertEqual(rows, [])  # 規則 E7: 何も取らない（印だけが付く）
 
 
 class WholeMessageRecall(unittest.TestCase):

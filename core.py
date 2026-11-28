@@ -22,7 +22,6 @@ BLOCK_HEAD = ("[控え（過去の発言の原文から機械的に写した値�
               "ここにあれば本人がこの会話で伝えた値なので、そのまま使ってよい。古い行は後の発言で変わっていることがある。"
               "ID の「」は、その番号が出てきた原文の一部。細部は recall で原文を開く）]")
 BLOCK_CLOSE = "[控えここまで]"
-_BLOCK_RE = re.compile(r"\[控え（.*?" + re.escape(BLOCK_CLOSE), re.S)
 SUMMARY_PREFIX = "[CONTEXT COMPACTION"
 _SENTENCE_END = re.compile(r"[。！？\n]+")
 
@@ -123,7 +122,9 @@ class Line:
 
 ORPHAN = "\x00呼び出し不明"  # Line.secret に入れる目印: 呼び出しを確かめられない道具の結果（規則 E5a の 5）
 UNREADABLE = "\x01読めない形"  # 秘密の語の代わりに入る目印: 最後まで読めなかった発言（規則 E5a の 2）。秘密と同じに扱う
-_MARKERS = (ORPHAN, UNREADABLE)
+OWN_BLOCK = "\x01控えの塊"  # 目印: 本文に、控えの塊の始まり・終わりの文字列がある発言（規則 E7）。秘密と同じに扱う
+_MARKERS = (ORPHAN, UNREADABLE, OWN_BLOCK)
+ROLES = ("user", "assistant", "tool")
 
 
 # ---------------------------------------------------------------- 発言の文
@@ -163,6 +164,16 @@ def flatten(role: str, content: Any) -> str:
     return content
 
 
+def not_a_message(role: Any, content: Any, compressed_summary: Any = False) -> bool:
+    """規則 E7・E5a の 9: 控えも recall も読まない版（要約の版、本人・コハコ・道具以外の役割の版）。
+    控えの側と recall の側で同じ決め方をする（片方だけが読み飛ばすと、もう片方で語の検査を通らない版ができる）。
+    要約かどうかは、要約の印か、本文そのものの先頭で決める。JSON の中の文字列の先頭では決めない（道具の結果を要約と見誤らない）。"""
+    if role not in ROLES or compressed_summary:
+        return True
+    text = content if isinstance(content, str) else flatten(role, content)
+    return isinstance(text, str) and text.lstrip().startswith(SUMMARY_PREFIX)
+
+
 def clean_text(text: str) -> str:
     """字として保存できない符号（片方だけのサロゲート）を ? に置き換える（規則 S7）。"""
     try:
@@ -172,19 +183,14 @@ def clean_text(text: str) -> str:
         return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def strip_own_block(text: str) -> str:
-    return _BLOCK_RE.sub("", text)
+BLOCK_OPEN = "[控え（"
+# 規則 E7: 文面から塊を「除く」処理は持たない。自分が添えた塊は、Hermes が model 向けの写し（api_content）にだけ入れ、
+# 発言の本文（content）には入れない（v0.23.3・v0.23.4 の履歴と保管で確認）。本文に塊の始まり・終わりの文字列がある発言は、
+# 丸ごと取らない・返さない（OWN_BLOCK の目印）。除く処理があると、「語を探す文面」と「値を取る文面」が食い違う入口になる。
 
 
-SECRET_LINE_HEAD = "秘密: "
-SECRET_LINE_TAIL = "の記載あり（値は控えていない。場所は recall で開ける）"
-_SECRET_LINE_RE = re.compile("^" + re.escape(SECRET_LINE_HEAD) + r"(?:「[^」\n]*」、?)+" + re.escape(SECRET_LINE_TAIL) + "$", re.M)
-
-
-def _without_own_secret_line(text: str) -> str:
-    """規則 E5: 秘密の語を探す時に除くのは、自分が添えた塊の中の「秘密: 「語」の記載あり…」の行だけ。
-    塊を丸ごと除くと、塊に見せかけた文面の中の語を見落とす。"""
-    return _BLOCK_RE.sub(lambda m: _SECRET_LINE_RE.sub("", m.group(0)), text)
+# 規則 V3: 添える文には秘密の語そのものを書かない（書くと、その行を語の検査から除く決まりが要り、そこが見落としの入口になる）
+HIDDEN_LINE = "伏せた発言: {n} 件（値は控えていない。recall でも本文は返らない）"
 
 
 def _cut_bytes(s: str, limit: int) -> str:
@@ -225,15 +231,39 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
 
 
+_PAIR_RE = re.compile("[\ud800-\udbff][\udc00-\udfff]")
+_ASCII_DROP = {c: None for c in list(range(0x00, 0x09)) + [0x0b, 0x0c] + list(range(0x0e, 0x20)) + [0x7f]}
+_FILLERS = "ㅤᅟᅠﾠ⠀"  # 字の分類は「文字」「記号」だが、目に見えない埋め草（規則 E5a の 6）
+
+
+def _join_pair(m: "re.Match") -> str:
+    hi, lo = m.group(0)
+    return chr(0x10000 + ((ord(hi) - 0xD800) << 10) + (ord(lo) - 0xDC00))
+
+
+def _ignored(c: str) -> bool:
+    """比べる時に捨てる字: 字に重ねる記号（濁点・半濁点・アクセントなど）、幅の無い字、改行・タブ以外の制御の字、片方だけのサロゲート、埋め草。"""
+    cat = unicodedata.category(c)
+    return cat in ("Mn", "Me", "Mc", "Cf", "Cs") or (cat == "Cc" and c not in "\n\r\t") or c in _FILLERS
+
+
 def _norm(s: str) -> str:
-    """比べる前の形: 全角・半角と英字の大小をそろえ、目に見えない字（幅の無い空白、字に重ねる記号）を捨てる（規則 E5a の 6）。"""
-    s = unicodedata.normalize("NFKC", s)
-    return "".join(c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me")).lower()
+    """比べる前の形（規則 E5a の 6）。秘密の語の側にも、探す文面の側にも、同じこの形を使う。
+    1) 2 つ 1 組で 1 字を表す符号（サロゲートの対）を 1 字にする 2) 字を分解する（NFKD: 全角・半角をそろえ、パ → ハ＋半濁点、é → e＋アクセント）
+    3) 字に重ねる記号と目に見えない字を全部捨てる 4) 英字を小文字にする。
+    濁点・アクセントの有無は区別しなくなる（「ハスワート」も「パスワード」と同じ。取らない側の誤り）。
+    捨てるかどうかは、文面に出てくる字の種類ごとに 1 回だけ調べる（長い文面で 1 字ずつ調べない）。"""
+    if s.isascii():
+        return s.translate(_ASCII_DROP).lower()
+    s = unicodedata.normalize("NFKD", _PAIR_RE.sub(_join_pair, s))
+    drop = {ord(c): None for c in set(s) if _ignored(c)}
+    return (s.translate(drop) if drop else s).lower()
 
 
 # 逆斜線の並びの先頭からだけ始める（長い並びで、始める位置ごとに読み直して遅くならないように）
 _ESC_RE = re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))")
-_SPELLING_ROUNDS = 8
+_XBYTES_RE = re.compile(r"(?<!\\)(?:\\+x[0-9a-fA-F]{2}){2,}")
+_VIEW_LIMIT = 24
 
 
 def _esc_char(m: "re.Match") -> str:
@@ -241,19 +271,43 @@ def _esc_char(m: "re.Match") -> str:
     return chr(code) if code <= 0x10FFFF else m.group(0)
 
 
-def _spellings(text: str) -> list:
-    """規則 E5a の 7: 字を別の書き方にしたもの（\\uXXXX・\\xXX・%XX・&#…;）を元の字に戻した文面。
-    JSON として読めるかどうかに頼らない。何重に書かれていても戻す。戻し切れない時は例外（呼んだ側が「読めない形」にする）。"""
-    out = [text]
+def _xbytes(m: "re.Match") -> str:
+    """\\xXX の並びを、UTF-8 の byte の並びとして読む（Python の bytes の表示など）。字にならない byte は置き換えの字にする（%XX と同じ）。"""
+    try:
+        return bytes(int(h, 16) for h in re.findall(r"x([0-9a-fA-F]{2})", m.group(0))).decode("utf-8", "replace")
+    except ValueError:
+        return m.group(0)
+
+
+def _unescape_once(text: str, as_bytes: bool = False) -> str:
+    """規則 E5a の 7: 字を別の書き方にしたもの（\\uXXXX・\\xXX・%XX・&#…;）を 1 段だけ元の字に戻す。
+    JSON として読めるかどうかに頼らない。as_bytes なら、\\xXX の並びを UTF-8 の byte の並びとして読む。"""
     if not any(c in text for c in "\\%&"):
-        return out
-    for _ in range(_SPELLING_ROUNDS):
-        cur = out[-1]
-        nxt = html.unescape(urllib.parse.unquote(_ESC_RE.sub(_esc_char, cur), errors="replace"))
-        if nxt == cur:
-            return out
-        out.append(nxt)
-    raise ValueError("too many layers of escaping")
+        return text
+    cur = text
+    if "\\" in cur:
+        if as_bytes:
+            cur = _XBYTES_RE.sub(_xbytes, cur)
+        cur = _ESC_RE.sub(_esc_char, cur)
+    return html.unescape(urllib.parse.unquote(cur, errors="replace"))
+
+
+def _views(text: str) -> list:
+    """規則 E5a の 7: 秘密の語を探す文面の全部（元の文面と、別の書き方を 1 段ずつ戻していった形。何重に書かれていても戻す）。
+    形が多すぎて調べ切れない時は例外（呼んだ側が「読めない形」＝秘密と同じ扱いにする）。"""
+    if not any(c in text for c in "\\%&"):
+        return [text]
+    seen = {text: None}
+    todo = [text]
+    while todo:
+        cur = todo.pop()
+        for nxt in (_unescape_once(cur), _unescape_once(cur, True)):
+            if nxt not in seen:
+                if len(seen) >= _VIEW_LIMIT:
+                    raise ValueError("too many forms to check")
+                seen[nxt] = None
+                todo.append(nxt)
+    return list(seen)
 
 
 def secret_words_in(text: str, cfg: "Config") -> list:
@@ -265,7 +319,7 @@ def secret_words_in(text: str, cfg: "Config") -> list:
 def _everything(x: Any, out: list) -> None:
     """規則 E5a: 値が持つ文字を全部 out に足す（辞書のキーも。JSON として読める文字列は中も。段数の上限は無い）。"""
     if isinstance(x, str):
-        out.extend(_spellings(_without_own_secret_line(x)))
+        out.extend(_views(x))  # 規則 E5: 語を探す時に除くものは無い（別の書き方を戻した形も全部探す）
         head = x.lstrip()[:1]
         if head and head in "{[\"":
             try:
@@ -285,15 +339,37 @@ def _everything(x: Any, out: list) -> None:
         _everything(vars(x) if hasattr(x, "__dict__") else repr(x), out)  # 知らない形は、探す範囲に入れる側へ倒す
 
 
-def secret_words_of(content: Any, cfg: "Config", context: Iterable = ()) -> list:
+def _words_of_part(part: Any, cfg: "Config", cache: Optional[dict]) -> list:
+    """context の 1 つ（道具の名前、呼び出しの並び）に出てくる秘密の語。呼び出しの並びは、同じ並びを 1 回だけ調べる
+    （同じ ID の呼び出しが大量にある履歴で、結果ごとに全部の呼び出しを調べ直さないように）。"""
+    key = id(part) if cache is not None and isinstance(part, (list, tuple)) else None
+    if key is not None and key in cache:
+        return cache[key][1]
+    out: list = []
+    try:
+        _everything(part, out)
+        words = secret_words_in("\n".join(out), cfg)
+    except Exception:
+        words = [UNREADABLE]
+    if key is not None:
+        cache[key] = (part, words)  # part も持つ（調べている間に同じ番地が別の値に使い回されないように）
+    return words
+
+
+def secret_words_of(content: Any, cfg: "Config", context: Iterable = (), cache: Optional[dict] = None) -> list:
     """規則 E5a: 発言の全体（本文の生の形・JSON のキーと中の文字列・context）に出てくる秘密の語。
     context は、道具の名前・その発言の道具の呼び出し・その結果を生んだ呼び出し。
-    最後まで読めなかった時（入れ子が深すぎるなど）は [UNREADABLE]: 確かめられないものは秘密と同じに扱う。"""
+    最後まで読めなかった時（入れ子が深すぎるなど）は [UNREADABLE]: 確かめられないものは秘密と同じに扱う。
+    本文に控えの塊の始まり・終わりの文字列がある時は OWN_BLOCK も返す（規則 E7）。"""
     out: list = []
     try:
         _everything(content, out)
-        _everything(list(context), out)
-        return secret_words_in("\n".join(out), cfg)
+        own_block = any(BLOCK_OPEN in t or BLOCK_CLOSE in t for t in out)  # 規則 E7: 本文に控えの塊の文字列がある発言は扱わない
+        found = set(secret_words_in("\n".join(out), cfg))
+        for part in context:
+            found.update(_words_of_part(part, cfg, cache))
+        return ([w for w in cfg.secret_words if w in found] + ([UNREADABLE] if UNREADABLE in found else [])
+                + ([OWN_BLOCK] if own_block else []))
     except Exception:
         return [UNREADABLE]
 
@@ -323,6 +399,33 @@ def call_index(messages: Iterable) -> dict:
     return calls
 
 
+def call_names(found: Iterable) -> list:
+    """呼び出し（call_index の値）の、道具の名前。"""
+    names: list = []
+
+    def walk(c: Any, depth: int) -> None:
+        if isinstance(c, str):  # 呼び出しやその function が文字列のまま保存されている時
+            try:
+                c = json.loads(c)
+            except (ValueError, RecursionError):
+                return
+        if depth > 3 or c is None or isinstance(c, (str, int, float, bool, list, tuple)):
+            return
+        name = _field(c, "name")
+        if isinstance(name, str) and name:
+            names.append(name)
+        walk(_field(c, "function"), depth + 1)
+
+    for c in found or ():
+        walk(c, 0)
+    return names
+
+
+def is_recall_name(name: Any) -> bool:
+    """規則 R1: recall 自身の名前か（英字の大小・全角半角・目に見えない字は区別しない）。"""
+    return isinstance(name, str) and _norm(name).strip() == "recall"
+
+
 def own_context(m: Any) -> tuple:
     """規則 E5a の 3・4: 発言そのものが持つ、本文のほかに秘密の語を探すもの（道具の名前、その発言の道具の呼び出し）。"""
     return (_field(m, "name"), _field(m, "tool_name"), _field(m, "tool_calls"))
@@ -341,12 +444,12 @@ def context_of(m: Any, calls: dict) -> Optional[tuple]:
     return ctx + (calls[cid],)
 
 
-def extract(role: str, content: Any, cfg: Config, context: Iterable = ()) -> list[Obs]:
+def extract(role: str, content: Any, cfg: Config, context: Iterable = (), cache: Optional[dict] = None) -> list[Obs]:
     """規則 E1〜E7: 1 件の発言から控えを抜き出す。context は規則 E5a の 3〜5（context_of の結果）。"""
-    text = clean_text(strip_own_block(flatten(role, content)))
+    text = clean_text(flatten(role, content))
     # 規則 E5: 秘密の語を 1 つでも含む発言からは、値を一切取らない（値の書かれ方を形で当てない）
     # 規則 E5a: 語は、抜き出し用の文面ではなく、発言の全体で探す
-    words = secret_words_of(content, cfg, context)
+    words = secret_words_of(content, cfg, context, cache)
     if words:
         return [Obs("秘密", w, "", seq=0) for w in words]
     if role == "tool" and len(text) > 2 * cfg.tool_scan_chars:
@@ -379,12 +482,16 @@ def extract(role: str, content: Any, cfg: Config, context: Iterable = ()) -> lis
                     if len(joined.encode("utf-8", "replace")) <= cfg.max_value_bytes:
                         value = joined
             out.append(Obs("明示", "明示" if explicit else "決定", _cut_bytes(value, cfg.max_value_bytes), seq=i))
+    # 規則 E5c（出口の確認）: 取った値・手がかりに秘密の語があれば、何も取らない（入口の数え上げに頼らない）
+    leaked = secret_words_of([x for o in out for x in (o.value, o.hint, o.hint.replace("＿", f" {o.value} "))], cfg) if out else []
+    if leaked:
+        return [Obs("秘密", w, "", seq=0) for w in leaked]
     return out
 
 
 def secret_marks(text: str, cfg: Config, found: Iterable = ()) -> list:
     """規則 R5: この発言を伏せる理由（秘密の語と目印）。空なら伏せない。found は本文の文面の外で見つかったもの（Line.secret）。"""
-    here = set(secret_words_in(text, cfg)) | set(found)
+    here = set(secret_words_of(text, cfg)) | set(found)  # 返す文面を、別の書き方を戻した形・塊を除いた形でも探す
     return [w for w in cfg.secret_words if w in here] + sorted(here - set(cfg.secret_words))
 
 
@@ -400,6 +507,8 @@ def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
                 + f"を含む発言のため、本文（{size} byte）は返さない］")
     if UNREADABLE in marks:
         return f"［伏せ: 最後まで読めない形の発言のため、本文（{size} byte）は返さない］"
+    if OWN_BLOCK in marks:
+        return f"［伏せ: 控えの塊の文面を含む発言のため、本文（{size} byte）は返さない］"
     return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
 
 
@@ -529,6 +638,7 @@ class Store:
         n = 0
         now = time.time()
         calls = call_index(m for m in (history or []) if isinstance(m, dict))  # 末尾だけでなく、渡された履歴の全部から
+        self._context_cache: dict = {}
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             for m in (history or [])[-self.cfg.scan_tail:]:
@@ -536,13 +646,17 @@ class Store:
                     continue
                 uid = m.get("message_uid")
                 role = m.get("role")
-                if not uid or role not in ("user", "assistant", "tool"):
+                if not uid:
                     continue
                 content = m.get("content")
-                if m.get("_compressed_summary") or (isinstance(content, str) and content.lstrip().startswith(SUMMARY_PREFIX)):
-                    continue
                 uid = clean_text(str(uid))
                 t = _finite_ts(m.get("timestamp"))
+                try:
+                    skip = not_a_message(role, content, m.get("_compressed_summary"))
+                except Exception:
+                    skip = True
+                if skip:  # 規則 E7: 要約の版・ほかの役割の版は読まない（recall と同じ決め方）
+                    continue
                 # 規則 S7: 1 件の発言の失敗を、同じ回のほかの発言の記録と印へ広げない
                 self.conn.execute("SAVEPOINT one_message")
                 try:
@@ -564,7 +678,7 @@ class Store:
 
     def _scan_one(self, conv: str, m: dict, uid: str, role: str, content: Any, t: Optional[float], now: float, calls: dict) -> int:
         context = context_of(m, calls)
-        found = extract(role, content, self.cfg, own_context(m) if context is None else context)
+        found = extract(role, content, self.cfg, own_context(m) if context is None else context, getattr(self, "_context_cache", None))
         words = [o.label for o in found if o.kind == "秘密"]
         if words:  # 規則 S6: この版に秘密の語がある
             self._taint(conv, uid, words, t, now)
@@ -640,6 +754,13 @@ class Store:
                 self.conn.execute(f"DELETE FROM {table} WHERE conversation_id=?", (victim[0],))
             self.conn.execute("DELETE FROM alias WHERE conversation_id=?", (victim[0],))
 
+    def marks(self) -> dict:
+        """規則 S6・R5: 秘密の印の全部（発言の ID → 語と目印）。会話の ID によらない。recall が伏せる発言を決めるのに使う。"""
+        out: dict = {}
+        for uid, word in self.conn.execute("SELECT uid, word FROM taint ORDER BY uid, word"):
+            out.setdefault(uid, []).append(word)
+        return out
+
     def tainted_uids(self, conversation_id: str) -> list:
         """秘密の印が付いた発言（規則 S6）。"""
         return [r[0] for r in self.conn.execute(
@@ -703,8 +824,8 @@ class Store:
         size = lambda s: len(s.encode("utf-8", "replace"))
         texts = sorted((r for r in rows if r.kind == "明示"), key=lambda r: (r.last_ts, r.last_uid, r.seq, r.value))
         ids = sorted((r for r in rows if r.kind == "ID"), key=lambda r: (not r.decided, -r.last_ts, r.value))
-        secrets = sorted({r.label for r in rows if r.kind == "秘密"})
-        secret_line = (SECRET_LINE_HEAD + "、".join(f"「{w}」" for w in secrets) + SECRET_LINE_TAIL) if secrets else ""
+        hidden = len(self.tainted_uids(conversation_id))
+        secret_line = HIDDEN_LINE.format(n=hidden) if hidden else ""  # 規則 V3: 数だけ。語は書かない
         fixed = size(BLOCK_HEAD) + 1 + size(BLOCK_CLOSE) + (size(secret_line) + 1 if secret_line else 0)
         rest_line_room = size("ほか 99999 件は recall で探せる") + 1
         budget = limit - fixed - rest_line_room
@@ -717,6 +838,11 @@ class Store:
                 return r.value
             before, _, after = r.hint.partition("＿")
             return "「" + f"{before} {r.value} {after}".strip() + "」"
+
+        # 規則 E5c（出口の確認）: 秘密の語を含む行は書かない
+        clean = lambda s: not secret_words_of(s, self.cfg)
+        texts = [r for r in texts if clean(f"{r.label}: {r.value}")]
+        ids = [r for r in ids if clean(id_item(r))]
 
         def id_line(n: int) -> str:
             return "ID: " + ", ".join(id_item(r) for r in ids[:n]) if n else ""
@@ -797,7 +923,7 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
             continue
         if ln.role == "tool" and ln.tool == "recall":  # 規則 R1: 自分の過去の結果は探さない
             continue
-        text = clean_text(strip_own_block(ln.text))
+        text = clean_text(ln.text)
         marks = secret_marks(text, cfg, ln.secret) if cfg.recall_redact else []
         # 規則 R5: 伏せる発言は、本文では探さない。当たるのは「当たった秘密の語」だけ（値を当てて確かめられないように）
         raw = ("\n".join(w for w in marks if w not in _MARKERS) if marks else text).encode("utf-8", "replace")
@@ -822,7 +948,7 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     results = []
     for _hit, _share, _idx, ln, raw, at, masked in picked[:limit]:
         # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
-        snippet = mask_secrets(clean_text(strip_own_block(ln.text)), cfg, ln.secret) if masked else _snippet(raw, raw, at, cfg)
+        snippet = mask_secrets(clean_text(ln.text), cfg, ln.secret) if masked else _snippet(raw, raw, at, cfg)
         results.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
                         "snippet": snippet})
     out = {"query": query, "total": len(picked), "partial": partial, "results": results}
@@ -842,6 +968,7 @@ def _align(b: bytes, k: int) -> int:
 
 def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: int = 1) -> dict:
     ref = (ref or "").strip()
+    lines = [ln for ln in lines if not (ln.role == "tool" and ln.tool == "recall")]  # 規則 R1: 自分の過去の結果は開かない・前後にも付けない
     idxs = [i for i, ln in enumerate(lines) if ref and ln.uid.startswith(ref)]
     if not idxs:
         return {"error": "その ref の発言は、この会話に無い", "ref": ref}
@@ -852,7 +979,7 @@ def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: in
     span = lines[max(0, i - around): i + around + 1]
     chunks = []
     for ln in span:
-        shown = _shown(clean_text(strip_own_block(ln.text)), cfg, ln.secret).encode("utf-8", "replace")
+        shown = _shown(clean_text(ln.text), cfg, ln.secret).encode("utf-8", "replace")
         chunks.append((ln, shown))
     total = sum(len(b) for _, b in chunks)
     pages = max(1, -(-total // cfg.page_bytes))
