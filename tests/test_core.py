@@ -286,30 +286,6 @@ class StoreRules(unittest.TestCase):
             store.conn.close()
             self.assertLessEqual(sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)), 2 * 1024 * 1024)
 
-    def test_file_from_an_older_layout_is_rebuilt(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "hikae.db")
-            old = sqlite3.connect(path)
-            old.execute("CREATE TABLE hikae(conversation_id TEXT, kind TEXT, label TEXT, value TEXT, PRIMARY KEY(conversation_id, kind, label, value))")
-            old.execute("INSERT INTO hikae VALUES('c1','ID','','OLD-11')")
-            old.commit()
-            old.close()
-            store = core.Store(core.open_db(path), CFG)
-            scan(store, "c1", self.history)
-            values = [r.value for r in store.rows("c1")]
-            self.assertIn("RX-55731", values)
-            self.assertNotIn("OLD-11", values)
-            store.conn.close()
-
-    def test_broken_file_is_recreated(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "hikae.db")
-            with open(path, "wb") as f:
-                f.write(b"this is not a database" * 100)
-            store = core.Store(core.open_db(path), CFG)
-            scan(store, "c1", self.history)
-            self.assertTrue(store.rows("c1"))
-
     def test_f3_locked_file_is_not_deleted(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "hikae.db")
@@ -323,30 +299,16 @@ class StoreRules(unittest.TestCase):
             other.execute("BEGIN EXCLUSIVE")
             other.execute("INSERT OR REPLACE INTO alias VALUES('s','c')")
             try:
-                with self.assertRaises(sqlite3.OperationalError):
+                with self.assertRaises(sqlite3.OperationalError):  # 「確かめられない」ではなく、その回だけの失敗
                     core.open_db(path, timeout=0.2)
                 self.assertTrue(os.path.exists(path))
+                self.assertTrue(os.path.exists(path + ".guard"))
             finally:
                 other.execute("COMMIT")
                 other.close()
             store = core.Store(core.open_db(path), CFG)
             self.assertEqual([r.value for r in store.rows("c1")], before)
             store.conn.close()
-
-    def test_f3_locked_during_layout_rebuild_is_not_deleted(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "hikae.db")
-            core.open_db(path).close()
-            other = sqlite3.connect(path, isolation_level=None)
-            other.execute("PRAGMA user_version=1")
-            other.execute("BEGIN IMMEDIATE")
-            try:
-                with self.assertRaises(sqlite3.OperationalError):
-                    core.open_db(path, timeout=0.2)
-                self.assertTrue(os.path.exists(path))
-            finally:
-                other.execute("ROLLBACK")
-                other.close()
 
 
 ROWS = [

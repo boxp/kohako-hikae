@@ -535,8 +535,14 @@ CREATE VIEW IF NOT EXISTS hikae AS
 # taint = 秘密の印（規則 S6）。発言ごと。付いたら消さない。印を付ける時、その発言の obs は全部消す。
 #         印は発言の ID（uid）だけで引く。conversation_id は「どの会話の添える文に記載ありと書くか」のためだけ。
 
-SCHEMA_VERSION = 3  # 表の形を変えたら上げる。違う版のファイルは空から作り直す（控えは近道なので失ってよい）。
-# 注意: 作り直すと秘密の印も消える。次に形を変える時は、taint を引き継ぐこと。
+SCHEMA_VERSION = 3  # 表の形を変えたら上げる。違う版のファイルは使わず、消しもしない（規則 F3）。
+# 注意: 次に形を変える時は、taint（秘密の印）を新しい形へ引き継ぐ道を作ること。作り直すと印を失う。
+_TABLES = {("table", "obs"), ("table", "taint"), ("table", "mark"), ("table", "alias"), ("view", "hikae")}
+GUARD_SUFFIX = ".guard"  # 目印のファイル: 「この場所に、印の入った控えのファイルを作ったことがある」
+
+
+class ProtectionUnknown(RuntimeError):
+    """規則 F3: 控えのファイルの秘密の印が残っていると確かめられない。控えを取らない・添えない・recall で返さない。"""
 
 
 _BROKEN_CODES = (getattr(sqlite3, "SQLITE_CORRUPT", 11), getattr(sqlite3, "SQLITE_NOTADB", 26))
@@ -544,50 +550,73 @@ _BROKEN_WORDS = ("not a database", "malformed", "disk image")
 
 
 def _is_broken(e: sqlite3.DatabaseError) -> bool:
-    """ファイルそのものが壊れている時だけ True。ロック待ち・書けない・そのほかは False（消してはいけない）。"""
+    """ファイルそのものが壊れている時だけ True。ロック待ち・書けない・そのほかは False（その回だけの失敗）。"""
     code = getattr(e, "sqlite_errorcode", None)
     if isinstance(code, int):
         return (code & 0xFF) in _BROKEN_CODES
     return any(w in str(e).lower() for w in _BROKEN_WORDS)
 
 
-def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
-    """控えのファイルを開く。壊れていたら消して空から作り直す（規則 F3）。表の形が古い時も作り直す。
+def _layout(conn: sqlite3.Connection) -> tuple:
+    """版の番号と、表・view の名前。読むだけ。"""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    items = {(t, n) for t, n in conn.execute("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+    return version, items
 
-    消すのは SQLite が「データベースではない」「中身が壊れている」と答えた時だけ。
-    ほかの process のロックを待ち切れなかった時などは、消さずにそのまま例外を上げる（呼んだ hook がその回を見送る。規則 F1）。"""
-    for attempt in (0, 1):
-        conn = None
-        try:
-            conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None)
+
+def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
+    """控えのファイルを開く（規則 F3）。このファイルを消すこと・作り直すこと・名前を変えることは、どの場合もしない。
+
+    新しく作るのは「ファイルが無い、または中身が空」で、目印のファイルも無い時だけ（失う印が無い）。
+    壊れている・ファイルだけ消えた・空に置き換わった・違う版の形の時は ProtectionUnknown を上げ、何も書かない。
+    ほかの process のロックを待ち切れなかった時などは、SQLite の例外をそのまま上げる（その回だけ見送る。規則 F1）。"""
+    guard = path + GUARD_SUFFIX
+    has_guard = os.path.exists(guard)
+    if has_guard and not os.path.exists(path):
+        raise ProtectionUnknown("控えのファイルが無い（目印はある）")
+    conn = None
+    try:
+        conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None)
+        version, items = _layout(conn)
+        if version == 0 and not items:  # 中身が空
+            if has_guard or os.path.exists(guard):
+                raise ProtectionUnknown("控えのファイルが空になっている（目印はある）")
             conn.execute("PRAGMA journal_mode=WAL")
-            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                conn.execute("BEGIN IMMEDIATE")
-                # 書き込みの番を取ってから確かめ直す（別の process が先に作り直していたら何もしない）
-                if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                    old = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table','view') "
-                                       "AND name IN ('hikae','obs','taint','mark','alias')").fetchall()
-                    for kind, name in sorted(old, key=lambda x: x[0] != "view"):
-                        conn.execute(f"DROP {'VIEW' if kind == 'view' else 'TABLE'} IF EXISTS {name}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:  # 書き込みの番を取ってから確かめ直す（別の process が先に作っていたら何もしない）
+                version, items = _layout(conn)
+                if version == 0 and not items:
+                    for statement in _SCHEMA.split(";"):
+                        if statement.strip():
+                            conn.execute(statement)
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 conn.execute("COMMIT")
-            conn.executescript(_SCHEMA)
-            conn.execute("SELECT count(*) FROM hikae").fetchone()
-            return conn
-        except sqlite3.DatabaseError as e:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            if attempt or not _is_broken(e):
+            except BaseException:
+                conn.execute("ROLLBACK")
                 raise
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    os.remove(path + suffix)
-                except OSError:
-                    pass
-    raise RuntimeError("unreachable")
+            version, items = _layout(conn)
+        if version != SCHEMA_VERSION or not _TABLES <= items:
+            raise ProtectionUnknown(f"控えのファイルが今の版の形ではない（版の番号 {version}）")
+        check = conn.execute("PRAGMA quick_check(1)").fetchone()
+        if not check or check[0] != "ok":
+            raise ProtectionUnknown("控えのファイルの中身が壊れている")
+        conn.execute("SELECT count(*) FROM taint").fetchone()
+        conn.execute("SELECT count(*) FROM hikae").fetchone()
+        conn.execute("PRAGMA journal_mode=WAL")
+        if not os.path.exists(guard):  # 正しい形で作り終えた後に書く。書けなければ使わない
+            with open(guard, "w", encoding="utf-8") as f:
+                f.write("kohako-hikae: この場所に控えのファイル（秘密の印を含む）を作ったことがある。"
+                        "hikae.db だけを消さないこと（仕様 F3）。\n")
+        return conn
+    except BaseException as e:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if isinstance(e, sqlite3.DatabaseError) and _is_broken(e):
+            raise ProtectionUnknown("控えのファイルが壊れている") from e
+        raise
 
 
 def _finite_ts(ts: Any) -> Optional[float]:

@@ -4,6 +4,7 @@ Hermes とつなぐ所だけをここに置く。中身は core.py。仕様は v
 使う口は公開されたものだけ: hook 3 つ（post_llm_call / post_compaction / pre_llm_call）、道具 1 つ（recall）、
 plugin の保存場所（plugin_data_dir）、保管の読み取り専用の口（open_persistence_reader）、伏せ処理（ctx.redact_text）。
 どの hook も例外を外へ出さない。壊れても、標準の圧縮だけの Hermes と同じ動きに戻る。
+控えのファイルの秘密の印を確かめられない時（規則 F3）は、控えを取らず・添えず・recall で何も返さない。
 """
 from __future__ import annotations
 
@@ -144,6 +145,8 @@ def register(ctx: Any) -> None:
                     store.scan(conv, _rows_as_history(_read_rows(session_id, limit=cfg.scan_tail)))
                 except Exception:
                     logger.debug("kohako-hikae: store tail scan skipped", exc_info=True)
+        except core.ProtectionUnknown as e:  # 規則 F3: 取らない・添えない
+            logger.warning("kohako-hikae: post_llm_call skipped (秘密の印を確かめられない: %s)", e)
         except Exception:
             logger.warning("kohako-hikae: post_llm_call skipped", exc_info=True)
 
@@ -155,6 +158,8 @@ def register(ctx: Any) -> None:
                 if old_session_id:
                     store.alias(session_id, old_session_id)
                 store.mark(store.conversation_of(session_id))
+        except core.ProtectionUnknown as e:  # 規則 F3: 取らない・添えない
+            logger.warning("kohako-hikae: post_compaction skipped (秘密の印を確かめられない: %s)", e)
         except Exception:
             logger.warning("kohako-hikae: post_compaction skipped", exc_info=True)
 
@@ -167,6 +172,9 @@ def register(ctx: Any) -> None:
                 store.scan(conv, conversation_history or [])
                 text = store.take_injection(conv)
             return {"context": text} if text else None
+        except core.ProtectionUnknown as e:  # 規則 F3: 取らない・添えない
+            logger.warning("kohako-hikae: pre_llm_call skipped (秘密の印を確かめられない: %s)", e)
+            return None
         except Exception:
             logger.warning("kohako-hikae: pre_llm_call skipped", exc_info=True)
             return None
@@ -181,6 +189,9 @@ def register(ctx: Any) -> None:
                 try:
                     with _open_store(cfg) as store:
                         marks = store.marks()
+                except core.ProtectionUnknown as e:  # 規則 F3・R6
+                    logger.warning("kohako-hikae: recall refused (秘密の印を確かめられない: %s)", e)
+                    return json.dumps({"error": "秘密の印を確かめられないので返さない。控えのファイルの確認が要る"}, ensure_ascii=False)
                 except Exception:
                     logger.warning("kohako-hikae: marks not readable", exc_info=True)
                     return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
