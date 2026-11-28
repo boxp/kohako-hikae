@@ -1067,6 +1067,20 @@ def _fragments(term: bytes) -> set:
     return {t[i:i + 2].encode("utf-8", "replace") for i in range(len(t) - 1)} or {term}
 
 
+def _entry(ln: Line, cfg: Config, key: str, body: str, masked: bool) -> dict:
+    """recall が 1 件の発言について返す欄を、ここ 1 か所で組み立てる（規則 R5b）。
+    伏せた発言は ref・役割・時刻・伏せの 1 行だけ。道具の名前は発言が持つものの 1 つなので、伏せた発言では返さない。
+    伏せていない発言でも、名前そのものに秘密の語がある時・確かめられない時は名前を返さない（出口の確認）。"""
+    tool = ln.tool if isinstance(ln.tool, str) else ""
+    if cfg.recall_redact and tool:
+        try:
+            if masked or secret_words_of(tool, cfg):
+                tool = ""
+        except Exception:
+            tool = ""
+    return {"ref": _ref(ln.uid), "role": ln.role, "tool": tool, "time": _when(ln.ts), key: body}
+
+
 def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]] = None,
            limit: Optional[int] = None) -> dict:
     terms = [t.lower().encode("utf-8", "replace") for t in (query or "").split()]
@@ -1107,8 +1121,7 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     for _hit, _share, _idx, ln, raw, at, masked in picked[:limit]:
         # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
         snippet = mask_secrets(clean_text(ln.text), cfg, ln.secret) if masked else _snippet(raw, raw, at, cfg)
-        results.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
-                        "snippet": snippet})
+        results.append(_entry(ln, cfg, "snippet", snippet, masked))
     out = {"query": query, "total": len(picked), "partial": partial, "results": results}
     if partial:
         out["note"] = "すべての語を含む発言は無い。一部の語だけ一致した発言を返した"
@@ -1137,18 +1150,18 @@ def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: in
     span = lines[max(0, i - around): i + around + 1]
     chunks = []
     for ln in span:
-        shown = _shown(clean_text(ln.text), cfg, ln.secret).encode("utf-8", "replace")
-        chunks.append((ln, shown))
-    total = sum(len(b) for _, b in chunks)
+        text = clean_text(ln.text)
+        masked = bool(cfg.recall_redact and secret_marks(text, cfg, ln.secret))
+        chunks.append((ln, _shown(text, cfg, ln.secret).encode("utf-8", "replace"), masked))
+    total = sum(len(b) for _, b, _m in chunks)
     pages = max(1, -(-total // cfg.page_bytes))
     page = max(1, min(int(page or 1), pages))
     lo, hi = (page - 1) * cfg.page_bytes, page * cfg.page_bytes
     out, pos = [], 0
-    for ln, b in chunks:
+    for ln, b, masked in chunks:
         a, z = max(lo, pos), min(hi, pos + len(b))
         if a < z:
             part = b[_align(b, a - pos): _align(b, z - pos)]
-            out.append({"ref": _ref(ln.uid), "role": ln.role, "tool": ln.tool, "time": _when(ln.ts),
-                        "text": part.decode("utf-8", "ignore")})
+            out.append(_entry(ln, cfg, "text", part.decode("utf-8", "ignore"), masked))
         pos += len(b)
     return {"ref": _ref(lines[i].uid), "page": page, "pages": pages, "messages": out}
