@@ -65,11 +65,14 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
         return list(reader.messages.read_transcript(session_id, request))
 
 
-def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks: Optional[dict] = None) -> list:
+def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks: Optional[dict] = None,
+                      seen: Optional[dict] = None) -> list:
     """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。
     marks は控えのファイルの印（規則 S6・S8・S9。発言の ID → 語と目印）。印のある発言は、今読める版に語が無くても伏せる。
     規則 R8: 返す・返さないの材料は、発言ごとに 1 つ（Line.secret = 控えのファイルの印 ∪ 今の保管の全部の版から付く印）。
-    「recall の結果」もその 1 つで、別の仕組みを持たない。決めるのは core の探す・開く側（core._verdict）。"""
+    「recall の結果」もその 1 つで、別の仕組みを持たない。決めるのは core の探す・開く側（core._verdict）。
+    規則 R9: seen を渡すと、発言ごとの印の全部（返さない発言・今のターンの発言・本文が空の発言の分も）を入れて返す。
+    呼ぶ側（recall）は、控えのファイルにまだ無い印を、何かを返す前に控えのファイルへ残す。"""
     marks = marks or {}
     rows = _read_rows(session_id)
     calls = core.call_index(rows)
@@ -96,6 +99,9 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             idents.setdefault(uid, set()).add(core.identity_of(r))  # 規則 S9 の b: 読む版の身元
             context = core.context_of(r, calls)
             found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
+            if not isinstance(r.content, str) or text != r.content:
+                # 規則 R8 の c・R9: 返す文面（整える前）からも語を探す。出口で見つかる語も、ここで印にして残せるようにする
+                found = found + [w for w in core.secret_words_of(text, cfg) if w not in found]
             if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
                 found = found + [core.ORPHAN]
             if r.role == "tool":
@@ -118,6 +124,8 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             best[uid] = (r, text)
         elif len(text) > len(best[uid][1]):
             best[uid] = (best[uid][0], text)
+    if seen is not None:
+        seen.update(secret)
     order.sort(key=lambda u: (best[u][0].timestamp or 0.0))
     lines = []
     cut = 0
@@ -218,20 +226,30 @@ def register(ctx: Any) -> None:
             if not session_id:
                 return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
             # 規則 R5・R8 の a: 控えのファイルの印は、設定によらず毎回見る。確かめられない時は、何も返さない
+            # 規則 R9: 今の保管の版から見つけた印は、何かを返す前に控えのファイルへ残す（その版が後で保管から消えても
+            # 伏せ続けるため）。残せなかった回は、何も返さない。ここから下で lines を使う前に return・例外で抜けること
+            lines = None
             try:
                 with _open_store(cfg) as store:
                     marks = store.marks()
+                    seen: dict = {}
+                    try:
+                        found = _lines_for_recall(session_id, cfg, marks, seen)
+                    except Exception:
+                        logger.warning("kohako-hikae: store not readable", exc_info=True)
+                        return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)
+                    fresh = core.marks_to_keep(seen, marks)
+                    if fresh:
+                        store.keep_marks(store.conversation_of(session_id), fresh)
+                    lines = found
             except core.ProtectionUnknown as e:  # 規則 F3・R6
                 logger.warning("kohako-hikae: recall refused (秘密の印を確かめられない: %s)", e)
                 return json.dumps({"error": "秘密の印を確かめられないので返さない。控えのファイルの確認が要る"}, ensure_ascii=False)
             except Exception:
-                logger.warning("kohako-hikae: marks not readable", exc_info=True)
+                logger.warning("kohako-hikae: marks not readable or not kept", exc_info=True)
                 return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
-            try:
-                lines = _lines_for_recall(session_id, cfg, marks)
-            except Exception:
-                logger.warning("kohako-hikae: store not readable", exc_info=True)
-                return json.dumps({"error": "今は保管を開けない。あとでもう一度試す"}, ensure_ascii=False)
+            if lines is None:
+                return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
             if args.get("ref"):
                 out = core.open_ref(lines, str(args["ref"]), cfg, around=_int(args.get("around"), 0), page=_int(args.get("page"), 1))
             else:

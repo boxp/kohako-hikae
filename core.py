@@ -567,6 +567,24 @@ def mask_secrets(text: str, cfg: Config, found: Iterable = ()) -> str:
     return f"［伏せ: 呼び出しが見つからない道具の結果のため、本文（{size} byte）は返さない］"
 
 
+def marks_to_keep(found: dict, known: dict) -> dict:
+    """規則 R9: 見つけた印（発言の ID → 語と目印）のうち、控えのファイル（known）にまだ無く、残す決まりのもの。
+    「呼び出しを確かめられない」（ORPHAN）だけは版ごとのままで残さない（規則 S9）。文字列でない印は「読めない形」にする。
+    発言の ID は控えの側と同じ形（文字列にして整えた形）にそろえる。"""
+    out: dict = {}
+    for uid, words in (found or {}).items():
+        uid = clean_text(str(uid))
+        have = set(known.get(uid, ()) or ())
+        keep: list = []
+        for w in (words or ()):
+            w = w if isinstance(w, str) else UNREADABLE
+            if w != ORPHAN and w not in have and w not in keep:
+                keep.append(w)
+        if keep:
+            out[uid] = keep
+    return out
+
+
 # ---------------------------------------------------------------- 保存
 
 _SCHEMA = """
@@ -968,6 +986,31 @@ class Store:
             for table in ("obs", "mark"):  # taint（秘密の印）は残す。消すと、後で語の無い版を読んだ時に値が入る
                 self.conn.execute(f"DELETE FROM {table} WHERE conversation_id=?", (victim[0],))
             self.conn.execute("DELETE FROM alias WHERE conversation_id=?", (victim[0],))
+
+    def keep_marks(self, conversation_id: str, found: dict) -> int:
+        """規則 R9: recall が今の保管の版から見つけた印（発言の ID → 語と目印）を残す。返すのは新しく付けた印の数。
+        hook が印を付ける時と同じ所（_taint）を通す: 消えない・その発言から前に取った値を消す・詰め直す（S6・S6b）。
+        印を消す・減らすことはしない。書けなかった時は SQLite の例外をそのまま上げる（呼ぶ側は何も返さない）。"""
+        todo = [(uid, words) for uid, words in marks_to_keep(found, {}).items()]
+        if not todo:
+            return 0
+        now = time.time()
+        new = 0
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for uid, words in todo:
+                have = {r[0] for r in self.conn.execute("SELECT word FROM taint WHERE uid=?", (uid,))}
+                fresh = [w for w in words if w not in have]
+                if fresh:
+                    self._taint(conversation_id, uid, fresh, None, now)
+                    new += len(fresh)
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        if new:
+            self.scrub()  # 規則 S6b
+        return new
 
     def marks(self) -> dict:
         """規則 S6・R5: 秘密の印の全部（発言の ID → 語と目印）。会話の ID によらない。recall が伏せる発言を決めるのに使う。"""
