@@ -11,7 +11,8 @@ run() { bash scripts/scenario2.sh "$ARM" "$1" "$2"; }
 logn() { cat "$H"/logs/agent.log "$H"/logs/errors.log 2>/dev/null | grep -c "$1"; }
 restart() { bash scripts/stop_gw.sh "$H"; for p in $(bash scripts/gwpids.sh "$T/$H"); do kill "$p" 2>/dev/null; done; sleep 3; }
 rm -rf "$S/plugin-backup"; cp -r "$H/plugins/kohako-hikae" "$S/plugin-backup"
-sed -i 's/^    text = strip_own_block(flatten(role, content))$/    raise RuntimeError("trial fault: extract")/' "$H/plugins/kohako-hikae/core.py"
+sed -i 's/^    text = clean_text(flatten(role, content))$/    raise RuntimeError("trial fault: extract")/' "$H/plugins/kohako-hikae/core.py"
+grep -q 'raise RuntimeError("trial fault: extract")' "$H/plugins/kohako-hikae/core.py" || { echo "fault not inserted: the line to replace was not found in core.py (update the sed above)" >&2; exit 1; }
 restart; a=$(logn "trial fault: extract"); echo "(plugin code raises)"; run "$N" $((N+5)); echo "log lines 'trial fault: extract': +$(( $(logn 'trial fault: extract') - a )) / 'kohako-hikae: .* skipped' total $(logn 'kohako-hikae: .* skipped')"
 rm -rf "$H/plugins/kohako-hikae"; cp -r "$S/plugin-backup" "$H/plugins/kohako-hikae"
 sed -i '/^    def \(post_llm_call\|post_compaction\|pre_llm_call\)(/,/^        try:$/ s/^        try:$/        raise RuntimeError("trial fault: hook")\n        try:/' "$H/plugins/kohako-hikae/__init__.py"
