@@ -105,9 +105,10 @@ class WholeMessageRecall(unittest.TestCase):
         out = core.open_ref(lines, "p01", CFG)
         self.assertEqual(out["messages"][0]["text"], "［伏せ: 呼び出しが見つからない道具の結果のため、本文（15 byte）は返さない］")
 
-    def test_r5_off_returns_the_body(self):
+    def test_r8_no_config_returns_the_body(self):
         lines = [core.Line("p01aaaaaaaaaa", "tool", "", 1.0, "AB-1234", secret=("token",))]
-        self.assertEqual(core.open_ref(lines, "p01", core.Config(recall_redact=False))["messages"][0]["text"], "AB-1234")
+        self.assertFalse(hasattr(core.Config(), "recall_redact"))
+        self.assertNotIn("AB-1234", repr(core.open_ref(lines, "p01", core.Config())))
 
 
 def load_plugin():

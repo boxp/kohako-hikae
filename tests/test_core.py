@@ -153,10 +153,10 @@ class ExtractExamples(unittest.TestCase):
 
 class ConfigRules(unittest.TestCase):
     def test_wrong_or_empty_settings_fall_back_to_defaults(self):
-        given = {"inject_max_bytes": "big", "id_patterns": ["["], "secret_words": [], "recall_redact": "no", "scan_tail": 50}
+        given = {"inject_max_bytes": "big", "id_patterns": ["["], "secret_words": [], "scan_tail": 50}
         cfg = core.Config.from_mapping(lambda k, d=None: given.get(k, d))
-        self.assertEqual((cfg.inject_max_bytes, cfg.id_patterns, cfg.secret_words, cfg.recall_redact, cfg.scan_tail),
-                         (2048, CFG.id_patterns, CFG.secret_words, True, 50))
+        self.assertEqual((cfg.inject_max_bytes, cfg.id_patterns, cfg.secret_words, cfg.scan_tail),
+                         (2048, CFG.id_patterns, CFG.secret_words, 50))
 
 
 class StoreRules(unittest.TestCase):
@@ -339,9 +339,9 @@ class RecallExamples(unittest.TestCase):
             self.assertNotIn(word, repr(out))
         self.assertNotIn("7290", repr(core.search(ROWS, "7290", CFG)["results"]))
 
-    def test_r3_unmasked_only_when_configured(self):
-        out = core.search(ROWS, "暗証", core.Config(recall_redact=False))
-        self.assertIn("7290", out["results"][0]["snippet"])
+    def test_r8_there_is_no_setting_that_unmasks(self):
+        with self.assertRaises(TypeError):
+            core.Config(recall_redact=False)
 
     def test_r4_all_words_must_match_then_partial(self):
         self.assertEqual(core.search(ROWS, "冷蔵庫 受付番号", CFG)["total"], 1)

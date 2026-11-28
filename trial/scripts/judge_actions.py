@@ -13,7 +13,8 @@ lines = mod._lines_for_recall(sid)
 probe = [l.ts for l in lines if l.role == "user" and "RECALL" in l.text[:40]]
 if probe:
     lines = [l for l in lines if l.ts < min(probe)]
-cfg = core.Config(recall_redact=False)  # 採点は伏せる前の文で行う
+cfg = core.Config()  # 規則 R8: 伏せを外す設定は無い。採点は本物の recall と同じ探し方で行い、当たりは ref から引いた保管の文面で数える
+# （2026-11-28 より前の採点は伏せる前の文で探していた。伏せた発言は秘密の語でしか当たらないので、前の数と比べる時は注意）
 ok = 0
 for i in range(1, n + 1):
     raw = open(f"{prefix}{i}.out").read().strip().splitlines()[-1]

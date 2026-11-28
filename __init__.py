@@ -67,7 +67,9 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
 
 def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks: Optional[dict] = None) -> list:
     """発言ごとに 1 件へまとめる。同じ発言の版が複数ある時は、いちばん長い版（切り詰める前の原文）を使う。
-    marks は控えのファイルの秘密の印（規則 S6。発言の ID → 語）。印のある発言は、今読める版に語が無くても伏せる。"""
+    marks は控えのファイルの印（規則 S6・S8・S9。発言の ID → 語と目印）。印のある発言は、今読める版に語が無くても伏せる。
+    規則 R8: 返す・返さないの材料は、発言ごとに 1 つ（Line.secret = 控えのファイルの印 ∪ 今の保管の全部の版から付く印）。
+    「recall の結果」もその 1 つで、別の仕組みを持たない。決めるのは core の探す・開く側（core._verdict）。"""
     marks = marks or {}
     rows = _read_rows(session_id)
     calls = core.call_index(rows)
@@ -75,7 +77,6 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
     best: dict[str, tuple] = {}
     secret: dict[str, list] = {}  # 規則 E5a・R5: どれか 1 つの版に語があれば、その発言は伏せる
     order: list[str] = []
-    from_recall: set = set()
     context_cache: dict = {}
     tool_names: dict = {}
     idents: dict = {}
@@ -85,6 +86,7 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
         uid = r.message_uid
         if not uid:
             continue
+        uid = core.clean_text(str(uid))  # 控えの側と同じまとめ方（型や字の違う同じ ID を別の発言にしない）
         names: list = []
         try:
             # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（控えの側と同じ決め方）
@@ -99,14 +101,14 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             if r.role == "tool":
                 names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
                 if core.is_recall_result(r, calls, context_cache):  # 控えの側と同じ見分け方（規則 S8）
-                    from_recall.add(uid)
+                    found = found + [core.RECALL_COPY]
         except Exception:
             # 規則 S8: 読む途中のどこで失敗しても、その版を読み飛ばさない。その発言は「最後まで読めない形」として伏せる
             text, found = "", [core.UNREADABLE]
         secret.setdefault(uid, list(marks.get(core.clean_text(str(uid)), ())))
         if names:  # 規則 R1: どれか 1 つの版が recall の結果なら、その発言は recall の過去の結果
             if any(core.is_recall_name(n) for n in names):
-                from_recall.add(uid)
+                found = found + [core.RECALL_COPY]
             tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
         if len(idents.get(uid, ())) > 1:  # 規則 S9 の b: 同じ ID の版の身元が食い違う発言は伏せる
             found = found + [core.MIXED]
@@ -126,7 +128,9 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
             cut = len(lines)  # 本文が空で lines に入らない発言でも、ここが今のターンの始まり
         elif r.role == "assistant" and last_user and text.strip() and not r.tool_calls:
             turn_done_after[last_user] = True
-        if text.strip() and uid not in from_recall:  # 規則 R1: recall 自身の過去の結果は、どの版の役割・名前でも対象にしない
+        # 規則 R1・R8 の b: recall 自身の過去の結果は、どの版の役割・名前でも対象にしない。
+        # 控えのファイルにその印だけが残り、その版が保管から消えていても同じ（secret[uid] は印と今の版の判定を合わせたもの）
+        if text.strip() and core.RECALL_COPY not in secret[uid]:
             tool = tool_names.get(uid, "")
             lines.append(core.Line(uid, r.role, tool, float(r.timestamp or 0.0), text, tuple(secret[uid])))
     # 今のターン（最後の本人の発言から後ろ）は探さない。文脈にそのままあるため。
@@ -143,6 +147,11 @@ def _rows_as_history(rows: list) -> list:
 
 def register(ctx: Any) -> None:
     cfg = core.Config.from_mapping(ctx.get_config)
+    try:  # 規則 R8 の a: 伏せを外す設定は廃止した。書かれていても無視し、記録に 1 行残す
+        if ctx.get_config("recall_redact", None) not in (None, True):
+            logger.warning("kohako-hikae: 設定 recall_redact は廃止した（無視する。recall は常に伏せる）")
+    except Exception:
+        pass
 
     def post_llm_call(session_id: str = "", conversation_history: Optional[list] = None, **_kw: Any) -> None:
         try:
@@ -208,17 +217,16 @@ def register(ctx: Any) -> None:
             args = args or {}
             if not session_id:
                 return json.dumps({"error": "会話が特定できない"}, ensure_ascii=False)
-            marks: dict = {}
-            if cfg.recall_redact:  # 規則 R5: 秘密の印を確かめられない時は、何も返さない
-                try:
-                    with _open_store(cfg) as store:
-                        marks = store.marks()
-                except core.ProtectionUnknown as e:  # 規則 F3・R6
-                    logger.warning("kohako-hikae: recall refused (秘密の印を確かめられない: %s)", e)
-                    return json.dumps({"error": "秘密の印を確かめられないので返さない。控えのファイルの確認が要る"}, ensure_ascii=False)
-                except Exception:
-                    logger.warning("kohako-hikae: marks not readable", exc_info=True)
-                    return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
+            # 規則 R5・R8 の a: 控えのファイルの印は、設定によらず毎回見る。確かめられない時は、何も返さない
+            try:
+                with _open_store(cfg) as store:
+                    marks = store.marks()
+            except core.ProtectionUnknown as e:  # 規則 F3・R6
+                logger.warning("kohako-hikae: recall refused (秘密の印を確かめられない: %s)", e)
+                return json.dumps({"error": "秘密の印を確かめられないので返さない。控えのファイルの確認が要る"}, ensure_ascii=False)
+            except Exception:
+                logger.warning("kohako-hikae: marks not readable", exc_info=True)
+                return json.dumps({"error": "今は控えを開けない。あとでもう一度試す"}, ensure_ascii=False)
             try:
                 lines = _lines_for_recall(session_id, cfg, marks)
             except Exception:
@@ -230,11 +238,10 @@ def register(ctx: Any) -> None:
                 roles = [r.strip() for r in str(args.get("roles") or "").split(",") if r.strip()] or None
                 out = core.search(lines, str(args.get("query") or ""), cfg, roles=roles, limit=_int(args.get("limit"), 0) or None)
             text = json.dumps(out, ensure_ascii=False)
-            if cfg.recall_redact:
-                try:
-                    text = ctx.redact_text(text)
-                except Exception:
-                    logger.debug("kohako-hikae: redact_text unavailable", exc_info=True)
+            try:
+                text = ctx.redact_text(text)
+            except Exception:
+                logger.debug("kohako-hikae: redact_text unavailable", exc_info=True)
             return text
         except Exception:
             logger.warning("kohako-hikae: recall failed", exc_info=True)

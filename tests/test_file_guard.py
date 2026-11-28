@@ -397,7 +397,7 @@ class AfterTheFileIsLost(unittest.TestCase):
                 for name, data in after.items():  # 値はどのファイルにも書かれていない
                     self.assertNotIn(b"RX-55731", data, name)
 
-    def test_redact_off_does_not_look_at_the_file(self):
+    def test_redact_off_in_the_settings_is_ignored_and_the_file_is_still_checked(self):
         with tempfile.TemporaryDirectory() as d:
             path = marked_file(d)
             garbage(path)
@@ -406,7 +406,7 @@ class AfterTheFileIsLost(unittest.TestCase):
             ctx.get_config = lambda key, default=None: False if key == "recall_redact" else default
             p.mod.register(ctx)
             out = json.loads(ctx.tools["recall"]({"query": "QQ-4242"}, session_id="s1"))
-            self.assertEqual(out["total"], 1)
+            self.assertEqual(out, {"error": UNKNOWN})  # 規則 R8 の a
 
     def test_lock_is_reported_as_before(self):
         with tempfile.TemporaryDirectory() as d:

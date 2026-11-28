@@ -278,7 +278,8 @@ class MaskLines(unittest.TestCase):
         for mark in (core.MIXED, core.RECALL_COPY):
             line = core.Line("p01aaaaaaaaaa", "tool", "lookup_AB-1234", 100.0, "受付番号は RX-55731。", secret=(mark,))
             out = json.dumps(core.open_ref([line], "p01aaaaaaaa", CFG), ensure_ascii=False)
-            self.assertIn("［伏せ: ", out)
+            # 規則 R8 の c: 「recall の結果」の印は、開く側でも対象にしない（伏せの 1 行も返さない）
+            self.assertIn("この会話に無い" if mark == core.RECALL_COPY else "［伏せ: ", out)
             self.assertNotIn("RX-55731", out)
             self.assertNotIn("AB-1234", out)
             self.assertEqual(core.search([line], "RX-55731", CFG)["total"], 0)

@@ -350,8 +350,8 @@ class RecallDoesNotSearchMaskedBodies(unittest.TestCase):
     def test_unmasked_messages_are_searched_as_before(self):
         self.assertEqual(core.search(self.LINES, "QQ-42", CFG)["total"], 1)
 
-    def test_redaction_off_searches_everything(self):
-        self.assertEqual(core.search(self.LINES, "7290", core.Config(recall_redact=False))["total"], 1)
+    def test_no_config_searches_masked_bodies(self):
+        self.assertEqual(core.search(self.LINES, "7290", core.Config())["total"], 0)  # 規則 R8 の a
 
 
 if __name__ == "__main__":

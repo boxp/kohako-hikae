@@ -36,7 +36,6 @@ class Config:
     explicit_words: tuple = ("覚えて", "控えて", "メモして", "忘れないで", "合言葉")
     decision_words: tuple = ("承認", "取り消", "取消", "訂正", "中止", "保留", "変更", "期限")
     secret_words: tuple = ("暗証", "パスワード", "password", "passcode", "token", "secret", "秘密鍵")
-    recall_redact: bool = True
     inject_kinds: tuple = ("summarize", "micro_summarize", "provider_native")
     max_value_bytes: int = 200
     tool_scan_chars: int = 15000  # 道具の結果は先頭と末尾をこの字数ずつ調べる
@@ -59,7 +58,7 @@ class Config:
         base = Config()
         values = {}
         for name in ("inject_max_bytes", "scan_tail", "id_patterns", "explicit_words", "decision_words",
-                     "secret_words", "recall_redact", "inject_kinds"):
+                     "secret_words", "inject_kinds"):
             default = getattr(base, name)
             try:
                 raw = get(name, None)
@@ -1112,8 +1111,42 @@ def _when(ts: float) -> str:
         return ""
 
 
-def _shown(text: str, cfg: Config, found: Iterable = ()) -> str:
-    return mask_secrets(text, cfg, found) if cfg.recall_redact else text
+def _out_of_scope(ln: Line) -> bool:
+    """規則 R1・R8 の b: recall 自身の過去の結果（控えのファイルの印・今の保管の版・道具の名前のどれで見分けたものでも）。
+    探さない・開かない・前後にも付けない。見分ける途中で失敗した発言も対象にしない（返さない側）。"""
+    try:
+        return RECALL_COPY in tuple(ln.secret or ()) or (ln.role == "tool" and is_recall_name(ln.tool))
+    except Exception:
+        return True
+
+
+def _verdict(ln: Line, cfg: Config) -> tuple:
+    """規則 R8: 1 件の発言を「対象にしない／伏せる／そのまま返す」のどれにするかを、ここ 1 か所で決める。
+    返すのは (対象にするか, 伏せる理由の並び, 整えた本文)。設定で外す道は無い。確かめる途中で失敗した発言は、
+    読めない形として伏せる（返さない側）。"""
+    if _out_of_scope(ln):
+        return False, [RECALL_COPY], ""
+    try:
+        text = clean_text(ln.text)
+        # 出口の確認: 整える前の文面でも語を探す（整えると字が替わって語が切れる形があるため）。文字列でない印は読めない形
+        found = tuple(ln.secret or ()) + tuple(secret_words_of(ln.text, cfg))
+        if not all(isinstance(w, str) for w in found):
+            return True, [UNREADABLE], ""
+        return True, secret_marks(text, cfg, found), text
+    except Exception:
+        return True, [UNREADABLE], ""
+
+
+def _notice(ln: Line, cfg: Config, marks: Iterable = ()) -> str:
+    """伏せの 1 行（規則 R5）。marks は _verdict が決めた理由。作る途中で失敗しても、本文は返さない。"""
+    try:
+        text = clean_text(ln.text)
+        out = mask_secrets(text, cfg, marks)
+        if out != text:
+            return out
+    except Exception:
+        pass
+    return "［伏せ: 最後まで読めない形の発言のため、本文は返さない］"
 
 
 def _snippet(raw: bytes, shown: bytes, at: int, cfg: Config) -> str:
@@ -1137,7 +1170,7 @@ def _entry(ln: Line, cfg: Config, key: str, body: str, masked: bool) -> dict:
     伏せた発言は ref・役割・時刻・伏せの 1 行だけ。道具の名前は発言が持つものの 1 つなので、伏せた発言では返さない。
     伏せていない発言でも、名前そのものに秘密の語がある時・確かめられない時は名前を返さない（出口の確認）。"""
     tool = ln.tool if isinstance(ln.tool, str) else ""
-    if cfg.recall_redact and tool:
+    if tool:
         try:
             if masked or secret_words_of(tool, cfg):
                 tool = ""
@@ -1158,35 +1191,34 @@ def search(lines: list[Line], query: str, cfg: Config, roles: Optional[list[str]
     for idx, ln in enumerate(lines):
         if wanted and ln.role not in wanted:
             continue
-        if ln.role == "tool" and ln.tool == "recall":  # 規則 R1: 自分の過去の結果は探さない
+        wanted_line, marks, text = _verdict(ln, cfg)  # 規則 R8: 判定はここだけ
+        if not wanted_line:
             continue
-        text = clean_text(ln.text)
-        marks = secret_marks(text, cfg, ln.secret) if cfg.recall_redact else []
         # 規則 R5: 伏せる発言は、本文では探さない。当たるのは「当たった秘密の語」だけ（値を当てて確かめられないように）
         raw = ("\n".join(w for w in marks if w not in _MARKERS) if marks else text).encode("utf-8", "replace")
         low = raw.lower()
         found = [low.find(t) for t in terms]
         hit = sum(1 for p in found if p >= 0)
         if hit == len(terms):
-            scored.append((hit, 0, idx, ln, raw, min(found), bool(marks)))
+            scored.append((hit, 0, idx, ln, raw, min(found), marks))
             continue
         gfound = [low.find(g) for g in grams]  # 規則 R3: 語を 2 文字ずつに切った断片の重なり
         share = sum(1 for p in gfound if p >= 0)
         if marks:  # 伏せる発言は、語がそのまま当たった時だけ（断片の重なりでは候補にしない）
             if hit:
-                scored.append((hit, 0, idx, ln, raw, 0, True))
+                scored.append((hit, 0, idx, ln, raw, 0, marks))
             continue
         if hit or (grams and share * 3 >= max(len(grams), 6)):
             at = min([p for p in found if p >= 0] or [p for p in gfound if p >= 0])
-            scored.append((hit, share, idx, ln, raw, at, False))
+            scored.append((hit, share, idx, ln, raw, at, []))
     full = [s for s in scored if s[0] == len(terms)]
     partial = not full and bool(scored)
     picked = sorted(full or scored, key=lambda s: (-s[0], -s[1], -s[2]))
     results = []
     for _hit, _share, _idx, ln, raw, at, masked in picked[:limit]:
         # 規則 R5: 伏せた発言は断り書きの 1 行だけ（本文の抜き書きはしない）
-        snippet = mask_secrets(clean_text(ln.text), cfg, ln.secret) if masked else _snippet(raw, raw, at, cfg)
-        results.append(_entry(ln, cfg, "snippet", snippet, masked))
+        snippet = _notice(ln, cfg, masked) if masked else _snippet(raw, raw, at, cfg)
+        results.append(_entry(ln, cfg, "snippet", snippet, bool(masked)))
     out = {"query": query, "total": len(picked), "partial": partial, "results": results}
     if partial:
         out["note"] = "すべての語を含む発言は無い。一部の語だけ一致した発言を返した"
@@ -1204,7 +1236,7 @@ def _align(b: bytes, k: int) -> int:
 
 def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: int = 1) -> dict:
     ref = (ref or "").strip()
-    lines = [ln for ln in lines if not (ln.role == "tool" and ln.tool == "recall")]  # 規則 R1: 自分の過去の結果は開かない・前後にも付けない
+    lines = [ln for ln in lines if not _out_of_scope(ln)]  # 規則 R1・R8 の b: 自分の過去の結果は開かない・前後にも付けない
     idxs = [i for i, ln in enumerate(lines) if ref and ln.uid.startswith(ref)]
     if not idxs:
         return {"error": "その ref の発言は、この会話に無い", "ref": ref}
@@ -1215,9 +1247,9 @@ def open_ref(lines: list[Line], ref: str, cfg: Config, around: int = 0, page: in
     span = lines[max(0, i - around): i + around + 1]
     chunks = []
     for ln in span:
-        text = clean_text(ln.text)
-        masked = bool(cfg.recall_redact and secret_marks(text, cfg, ln.secret))
-        chunks.append((ln, _shown(text, cfg, ln.secret).encode("utf-8", "replace"), masked))
+        _ok, marks, text = _verdict(ln, cfg)  # 規則 R8: 判定はここだけ
+        masked = bool(marks)
+        chunks.append((ln, (_notice(ln, cfg, marks) if masked else text).encode("utf-8", "replace"), masked))
     total = sum(len(b) for _, b, _m in chunks)
     pages = max(1, -(-total // cfg.page_bytes))
     page = max(1, min(int(page or 1), pages))
