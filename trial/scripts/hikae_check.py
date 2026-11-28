@@ -5,7 +5,7 @@ sid = sys.argv[2] if len(sys.argv) > 2 else None
 db = os.path.join(home, "plugin-data", "kohako-hikae", "hikae.db")
 if not os.path.exists(db):
     print("hikae.db: なし"); sys.exit(0)
-size = sum(os.path.getsize(db + s) for s in ("", "-wal", "-shm") if os.path.exists(db + s))
+size = sum(os.path.getsize(db + s) for s in ("", "-journal", "-wal", "-shm") if os.path.exists(db + s))
 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
 rows = con.execute("select conversation_id, kind, label, value from hikae").fetchall()
 keys = [tuple(r) for r in rows]

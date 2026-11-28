@@ -147,19 +147,19 @@ class OpenTable(unittest.TestCase):
                     self.assertEqual([n for n in after if n not in before and not n.endswith(("-wal", "-shm"))], [])
 
     def hot_copy(self, d, change=None):
-        """process が止まった時の形: 印が hikae.db-wal にだけある保存場所の写し。"""
+        """前の版が作った hikae.db-wal が隣に残っている保存場所の写し（今の版は WAL を使わない。規則 S6b）。
+        印の入ったファイルを、前の版と同じ WAL の形にして書き足し、閉じる前に写す。"""
         import shutil
         src = os.path.join(d, "src")
         os.mkdir(src)
-        path = os.path.join(src, "hikae.db")
-        store = core.Store(core.open_db(path), CFG)
-        store.conn.execute("PRAGMA wal_autocheckpoint=0")
-        store.scan("s1", [CALLS, FULL, OTHER])
-        if change:
-            store.conn.execute(change)
+        path = marked_file(src)
+        conn = sqlite3.connect(path, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(change or "INSERT INTO alias VALUES('x', 'y')")
         dst = os.path.join(d, "dst")
         shutil.copytree(src, dst)
-        store.conn.close()
+        conn.close()
         self.assertGreater(os.path.getsize(os.path.join(dst, "hikae.db-wal")), 0)
         return dst, os.path.join(dst, "hikae.db")
 
@@ -184,11 +184,44 @@ class OpenTable(unittest.TestCase):
                 for name in ("hikae.db", "hikae.db-wal", "hikae.db" + GUARD):
                     self.assertEqual(after.get(name), before.get(name), name)
 
-    def test_marks_that_are_only_in_the_wal_are_kept(self):
+    def test_wal_shaped_file_with_a_wal_is_refused_and_untouched(self):
+        """仕様の表: 今の版の形だが WAL の形になっているファイル → 確かめられない。ファイルは変わらない。"""
         with tempfile.TemporaryDirectory() as d:
-            _dst, path = self.hot_copy(d)
+            dst, path = self.hot_copy(d)
+            before = snapshot(dst)
+            for _ in range(3):
+                with self.assertRaises(core.ProtectionUnknown):
+                    core.open_db(path)
+            after = snapshot(dst)
+            for name in ("hikae.db", "hikae.db-wal", "hikae.db" + GUARD):
+                self.assertEqual(after.get(name), before.get(name), name)
+
+    def test_marks_survive_a_stop_in_the_middle_of_the_next_write(self):
+        """仕様の表: 印を確定した後、次の書き込みの途中で process が止まった（hikae.db-journal が残っている）→ 使える。印はそのまま。"""
+        import subprocess
+        import textwrap
+        with tempfile.TemporaryDirectory() as d:
+            path = marked_file(d)
+            code = textwrap.dedent(f"""
+                import os, sys
+                sys.path.insert(0, {os.path.abspath(ROOT)!r})
+                import core
+                store = core.Store(core.open_db({path!r}), core.Config())
+                store.conn.execute("PRAGMA cache_size=1")
+                def stop(self, conv):
+                    for i in range(400):
+                        self.conn.execute("INSERT INTO obs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                          ("zz", "ID", "", "FILL-%05d" % i, "f%d" % i, 0.0, 0, 0, 0, "x" * 400))
+                    os._exit(0)
+                core.Store._enforce_caps = stop
+                store.scan("s1", [{{"message_uid": "u9aaaaaaaaaaa", "role": "user", "content": "WW-1234 を承認", "timestamp": 9.0}}])
+            """)
+            subprocess.run([sys.executable, "-c", code], check=True)
+            self.assertIn("hikae.db-journal", os.listdir(d))
             store = core.Store(core.open_db(path), CFG)
             self.assertIn("t1aaaaaaaaaaa", store.marks())
+            self.assertEqual([r.value for r in store.rows("s1") if r.kind == "ID"], ["QQ-4242"])
+            self.assertNotIn("hikae.db-journal", os.listdir(d))
             store.conn.close()
 
     def test_another_process_finishing_the_first_creation_is_not_unknown(self):

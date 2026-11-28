@@ -15,6 +15,8 @@ Hermes 標準の圧縮（要約）は置き換えない。その上に次の 2 �
 壊れても、外しても、標準の圧縮だけの Hermes に戻る。
 秘密の印は控えのファイルにあるので、plugin はこのファイルを消さない・作り直さない（仕様 F3）。壊れている、`hikae.db` だけ消えた（隣の目印 `hikae.db.guard` は残っている）、空のファイルに置き換わった、表の形が違う版、のどれでも「印を確かめられない」として止まる: 控えを取らない・添えない、`recall` は本文を何も返さない。自分では戻らない。戻すのは人の手だけ（下の「外す時・消す時」）。見分けられないのは、保存場所ごと消された時と、開ける形の古い中身に戻された時（仕様の「わかっている限界」）。
 
+秘密の印を付けて消した値は、控えのファイルの byte としても残さない（仕様 S6b）: WAL を使わない（`hikae.db-wal` を作らない）、消した中身を 0 で上書きする（SQLite の secure_delete）、新しい印を付けたらファイルを生きている行だけで作り直す（VACUUM。できなかった時は次に開いた時にもう一度）。WAL の形になっているファイルと、前の版（版の番号 3 まで）のファイルは使わずに止まる。届かないもの: ファイルシステムより下に残るもの（消された `hikae.db-journal` の disk の場所、SSD、スナップショット、バックアップ）、process が途中で止まってから次に開くまでの `hikae.db-journal`、印が付く前に写されたファイル。原文そのものは Hermes の標準の保管（`state.db`）に残る（plugin は読むだけ）。
+
 - 決まり（現行仕様）: Obsidian vault `Projects/kohako-hikae/spec.md`
 - 試作の結果と採否: Obsidian vault `Projects/kohako-hikae/trial-report.md`
 - 設計の根拠: Obsidian vault `Projects/kohako-context-engine-design/design.md`
@@ -37,7 +39,7 @@ plugins:
         # secret_words: [PIN]   # 秘密の語を足す（既定の語は外せない）
 ```
 
-外す時・消す時: 外す時は `plugins.enabled` から消す。控えのファイルは `$HERMES_HOME/plugin-data/kohako-hikae/` にある。消す時は `hikae.db`・`hikae.db-wal`・`hikae.db-shm`・`hikae.db.guard` を全部一緒に消す（`hikae.db` だけ消すと、次に動かした時に「印を確かめられない」で止まる）。消すと秘密の印も失うので、続いている会話では前に伏せた発言の値がまた出うる。新しい会話に切り替えてから消す。
+外す時・消す時: 外す時は `plugins.enabled` から消す。控えのファイルは `$HERMES_HOME/plugin-data/kohako-hikae/` にある。消す時は保存場所のファイル（`hikae.db`・`hikae.db.guard`、あれば `hikae.db-journal`・前の版が作った `hikae.db-wal`・`hikae.db-shm`）を全部一緒に消す（`hikae.db` だけ消すと、次に動かした時に「印を確かめられない」で止まる）。消すと秘密の印も失うので、続いている会話では前に伏せた発言の値がまた出うる。新しい会話に切り替えてから消す。
 
 確認した Hermes の版: v0.23.3（caafe538）と v0.23.4（8fc03744）。
 

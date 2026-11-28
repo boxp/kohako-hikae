@@ -527,6 +527,7 @@ CREATE INDEX IF NOT EXISTS taint_uid ON taint(uid);
 CREATE TABLE IF NOT EXISTS mark(
   conversation_id TEXT PRIMARY KEY, pending INTEGER NOT NULL, compactions INTEGER NOT NULL, injections INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS alias(session_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS todo(name TEXT PRIMARY KEY, n INTEGER NOT NULL, done INTEGER NOT NULL) WITHOUT ROWID;
 CREATE VIEW IF NOT EXISTS hikae AS
   SELECT DISTINCT conversation_id, kind, label, value FROM obs
   UNION ALL SELECT DISTINCT conversation_id, '秘密', word, '' FROM taint WHERE unicode(word) > 1;
@@ -534,10 +535,15 @@ CREATE VIEW IF NOT EXISTS hikae AS
 # obs   = 「どの発言から、どの値を取ったか」。控えの行（hikae）は保存しない。印の無い発言の obs を値ごとにまとめて作る。
 # taint = 秘密の印（規則 S6）。発言ごと。付いたら消さない。印を付ける時、その発言の obs は全部消す。
 #         印は発言の ID（uid）だけで引く。conversation_id は「どの会話の添える文に記載ありと書くか」のためだけ。
+# todo  = 「詰め直しが要る」の記録（規則 S6b）。n = 新しい印を付けた書き込みの通し番号、done = どの番号まで詰め直したか。
+#         n > done の間が「要る」。どちらも増えるだけ（行を消して作り直すと、複数の process の間で番号が重なって見落とすため）。
 
-SCHEMA_VERSION = 3  # 表の形を変えたら上げる。違う版のファイルは使わず、消しもしない（規則 F3）。
+SCHEMA_VERSION = 4  # 表の形を変えたら上げる。違う版のファイルは使わず、消しもしない（規則 F3）。
 # 注意: 次に形を変える時は、taint（秘密の印）を新しい形へ引き継ぐ道を作ること。作り直すと印を失う。
-_TABLES = {("table", "obs"), ("table", "taint"), ("table", "mark"), ("table", "alias"), ("view", "hikae")}
+_TABLES = {("table", "obs"), ("table", "taint"), ("table", "mark"), ("table", "alias"), ("table", "todo"), ("view", "hikae")}
+# 版 4（規則 S6b）: WAL をやめ、消した中身を 0 で上書きし、新しい印の後に詰め直す。版 3 までのファイルは WAL と
+# 上書きなしで書かれていて、消した値が残っていることがあるので、引き継がない（F3 で止まる）。
+_READONLY_ROLLBACK = getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776)
 GUARD_SUFFIX = ".guard"  # 目印のファイル: 「この場所に、印の入った控えのファイルを作ったことがある」
 
 
@@ -569,11 +575,45 @@ def _check_current(conn: sqlite3.Connection) -> None:
     version, items = _layout(conn)
     if version != SCHEMA_VERSION or not _TABLES <= items:
         raise ProtectionUnknown(f"控えのファイルが今の版の形ではない（版の番号 {version}）")
+    mode = conn.execute("PRAGMA journal_mode").fetchone()  # 聞くだけ（変えない）
+    if not mode or str(mode[0]).lower() != "delete":  # 規則 S6b: WAL の形のファイルは使わない
+        raise ProtectionUnknown(f"控えのファイルが WAL などの形になっている（{mode[0] if mode else None}）")
     check = conn.execute("PRAGMA quick_check(1)").fetchone()
     if not check or check[0] != "ok":
         raise ProtectionUnknown("控えのファイルの中身が壊れている")
     conn.execute("SELECT count(*) FROM taint").fetchone()
     conn.execute("SELECT count(*) FROM hikae").fetchone()
+
+
+def _secure(conn: sqlite3.Connection) -> None:
+    """規則 S6b: 消した中身を 0 で上書きする設定にし、そうなったと確かめる。書く接続は、開いた直後に必ず通す。"""
+    row = conn.execute("PRAGMA secure_delete=ON").fetchone()
+    if not row or row[0] != 1:
+        raise ProtectionUnknown("消した中身を上書きする設定（secure_delete）にできない")
+
+
+def _needs_rollback(e: BaseException) -> bool:
+    """読み取り専用では読めない: 書き込みの途中で止まった残り（hikae.db-journal）を SQLite が戻す必要がある。"""
+    code = getattr(e, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code == _READONLY_ROLLBACK  # これだけ。ほかの「読み取り専用」の失敗（WAL の作業ファイルを作れない等）では書ける形で開かない
+    return isinstance(e, sqlite3.OperationalError) and str(e).lower() == "attempt to write a readonly database"
+
+
+def _refuse_wal(path: str) -> None:
+    """規則 S6b・F3: WAL の形のファイルと、隣に hikae.db-wal が残っている場所は使わない。
+    SQLite で開く前に、ファイルを読むだけで決める（SQLite は WAL の形のファイルを読み取り専用で開くだけでも
+    hikae.db-wal・hikae.db-shm を作り、残っている hikae.db-wal を取り込むことがあるため）。"""
+    if os.path.exists(path + "-wal"):
+        raise ProtectionUnknown("隣に hikae.db-wal が残っている（WAL は使わない）")
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+    except FileNotFoundError:
+        return
+    # SQLite のファイルの頭: 18・19 byte 目が 2 なら WAL の形
+    if head[:16] == b"SQLite format 3\x00" and len(head) >= 20 and (head[18] == 2 or head[19] == 2):
+        raise ProtectionUnknown("控えのファイルが WAL の形になっている")
 
 
 def _close(conn: Optional[sqlite3.Connection]) -> None:
@@ -587,7 +627,10 @@ def _close(conn: Optional[sqlite3.Connection]) -> None:
 def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
     """控えのファイルを開く（規則 F3）。このファイルを消すこと・作り直すこと・名前を変えることは、どの場合もしない。
 
-    すでにあるファイルは、まず読み取り専用で調べる（調べるだけでは hikae.db にも hikae.db-wal にも書かない・消さない）。
+    すでにあるファイルは、まず読み取り専用で調べる（調べるだけでは hikae.db に書かない・消さない）。
+    書き込みの途中で止まった残り（hikae.db-journal）があって読み取り専用では読めない時だけ、書ける形で開いて
+    SQLite に確定済みの状態へ戻させ、同じ確かめ方をする（規則 S6b。確定していた印は失われない）。
+    WAL は使わない。書く接続は secure_delete を ON にする（規則 S6b）。
     新しく作るのは「ファイルが無い、または中身が空」で、目印のファイルも無い時だけ（失う印が無い）。
     壊れている・ファイルだけ消えた・空に置き換わった・違う版の形の時は ProtectionUnknown を上げる。
     ほかの process のロックを待ち切れなかった時などは、SQLite の例外をそのまま上げる（その回だけ見送る。規則 F1）。"""
@@ -596,16 +639,28 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
     try:
         # 目印を先に見る（目印は、作り終えた後にしか書かれない。先に目印があってファイルが無ければ、本当に消えている）
         has_guard = os.path.exists(guard)
+        _refuse_wal(path)  # SQLite で開く前に
         empty = True
         if os.path.exists(path) and os.path.getsize(path) == 0:
-            pass  # 0 byte は「空」。SQLite では開かない（開くだけで、残っている hikae.db-wal を SQLite が消すため）
+            pass  # 0 byte は「空」。SQLite では開かない（前の版が残した hikae.db-wal があると、開くだけで SQLite が消すため）
         elif os.path.exists(path):
             conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True,
                                    timeout=timeout, isolation_level=None)
-            version, items = _layout(conn)
-            empty = version == 0 and not items
-            if not empty:
-                _check_current(conn)
+            try:
+                version, items = _layout(conn)
+                empty = version == 0 and not items
+                if not empty:
+                    _check_current(conn)
+            except sqlite3.Error as e:
+                if not (_needs_rollback(e) and os.path.exists(path + "-journal")):
+                    raise
+                conn.close()
+                conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+                _secure(conn)
+                version, items = _layout(conn)  # ここで SQLite が確定済みの状態へ戻す
+                empty = version == 0 and not items
+                if not empty:
+                    _check_current(conn)
             conn.close()
             conn = None
         elif has_guard:
@@ -613,6 +668,7 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
         if empty and has_guard:
             raise ProtectionUnknown("控えのファイルが空になっている（目印はある）")
         conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None)
+        _secure(conn)  # 規則 S6b: 何かを書く前に
         if empty:
             conn.execute("BEGIN IMMEDIATE")
             try:  # 書き込みの番を取ってから確かめ直す（別の process が先に作り終えていたら、作らずにそれを使う）
@@ -628,8 +684,7 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-        _check_current(conn)  # 読み取り専用で調べた後に入れ替わっていないか
-        conn.execute("PRAGMA journal_mode=WAL")
+        _check_current(conn)  # 読み取り専用で調べた後に入れ替わっていないか（WAL の形でないことも。規則 S6b）
         if not os.path.exists(guard):  # 正しい形で作り終えた後に書く。書けなければ使わない
             with open(guard, "w", encoding="utf-8") as f:
                 f.write("kohako-hikae: この場所に控えのファイル（秘密の印を含む）を作ったことがある。"
@@ -672,7 +727,9 @@ class Store:
         self.conn = conn
         self.cfg = cfg
         conn.isolation_level = None
+        _secure(conn)  # 規則 S6b（open_db を通らない接続でも）
         conn.executescript(_SCHEMA)
+        self.scrub()  # 規則 S6b: 前にできなかった詰め直しを、開いた時にもう一度試す
 
     # -- 会話の単位（規則 C1・C2）
     def conversation_of(self, session_id: str) -> str:
@@ -726,7 +783,28 @@ class Store:
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
+        self.scrub()  # 規則 S6b: 新しい印を付けた書き込みが確定した直後に詰め直す
         return n
+
+    # -- 消した値を保存場所のファイルに残さない（規則 S6b）
+    def scrub_pending(self) -> int:
+        """「詰め直しが要る」の記録の数（0 か 1）。"""
+        return self.conn.execute("SELECT count(*) FROM todo WHERE name='scrub' AND n>done").fetchone()[0]
+
+    def scrub(self) -> bool:
+        """「詰め直しが要る」の記録があれば、ファイルを生きている行だけで作り直し（VACUUM）、記録を消す。
+        できなかった時（ほかの process のロックなど）は記録を残して False。例外は外へ出さない（印と行はもう確定している）。"""
+        try:
+            row = self.conn.execute("SELECT n FROM todo WHERE name='scrub' AND n>done").fetchone()
+            if row is None:
+                return True
+            self.conn.execute("VACUUM")
+            # 詰め直しを始める前に見た番号までを「済み」にする。その後に別の process が付けた印は n がもっと大きいので、
+            # 「要る」のまま残る（次にもう一度）。done は増えるだけ
+            self.conn.execute("UPDATE todo SET done=? WHERE name='scrub' AND done<?", (row[0], row[0]))
+            return self.scrub_pending() == 0
+        except sqlite3.Error:
+            return False
 
     def _scan_one(self, conv: str, m: dict, uid: str, role: str, content: Any, t: Optional[float], now: float, calls: dict) -> int:
         context = context_of(m, calls)
@@ -745,9 +823,13 @@ class Store:
 
     def _taint(self, conv: str, uid: str, words: Iterable, t: Optional[float], now: float) -> None:
         """規則 S6: 印を付け、この発言から前に取ったものを全部消す（どの会話の ID で取ったものも）。"""
+        new = 0
         for w in words:
-            self.conn.execute("INSERT OR IGNORE INTO taint VALUES(?,?,?,?)", (conv, uid, w, t if t is not None else now))
-        self.conn.execute("DELETE FROM obs WHERE uid=?", (uid,))
+            new += self.conn.execute("INSERT OR IGNORE INTO taint VALUES(?,?,?,?)",
+                                     (conv, uid, w, t if t is not None else now)).rowcount
+        new += self.conn.execute("DELETE FROM obs WHERE uid=?", (uid,)).rowcount
+        if new:  # 規則 S6b: 新しい印を付けた・記録を消した時は、同じ書き込みの中で「詰め直しが要る」と記録する
+            self.conn.execute("INSERT INTO todo VALUES('scrub', 1, 0) ON CONFLICT(name) DO UPDATE SET n=n+1")
 
     def _upsert(self, conv: str, o: Obs, uid: str, ts: Optional[float], now: float) -> None:
         """発言 uid から値 o を取った、という記録。同じ発言の別の版から同じ値を取っても 1 件のまま。"""
