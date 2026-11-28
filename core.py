@@ -564,28 +564,62 @@ def _layout(conn: sqlite3.Connection) -> tuple:
     return version, items
 
 
+def _check_current(conn: sqlite3.Connection) -> None:
+    """今の版の形で、中身を読めることを確かめる。読むだけ。合わなければ ProtectionUnknown。"""
+    version, items = _layout(conn)
+    if version != SCHEMA_VERSION or not _TABLES <= items:
+        raise ProtectionUnknown(f"控えのファイルが今の版の形ではない（版の番号 {version}）")
+    check = conn.execute("PRAGMA quick_check(1)").fetchone()
+    if not check or check[0] != "ok":
+        raise ProtectionUnknown("控えのファイルの中身が壊れている")
+    conn.execute("SELECT count(*) FROM taint").fetchone()
+    conn.execute("SELECT count(*) FROM hikae").fetchone()
+
+
+def _close(conn: Optional[sqlite3.Connection]) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
     """控えのファイルを開く（規則 F3）。このファイルを消すこと・作り直すこと・名前を変えることは、どの場合もしない。
 
+    すでにあるファイルは、まず読み取り専用で調べる（調べるだけでは hikae.db にも hikae.db-wal にも書かない・消さない）。
     新しく作るのは「ファイルが無い、または中身が空」で、目印のファイルも無い時だけ（失う印が無い）。
-    壊れている・ファイルだけ消えた・空に置き換わった・違う版の形の時は ProtectionUnknown を上げ、何も書かない。
+    壊れている・ファイルだけ消えた・空に置き換わった・違う版の形の時は ProtectionUnknown を上げる。
     ほかの process のロックを待ち切れなかった時などは、SQLite の例外をそのまま上げる（その回だけ見送る。規則 F1）。"""
     guard = path + GUARD_SUFFIX
-    has_guard = os.path.exists(guard)
-    if has_guard and not os.path.exists(path):
-        raise ProtectionUnknown("控えのファイルが無い（目印はある）")
     conn = None
     try:
+        # 目印を先に見る（目印は、作り終えた後にしか書かれない。先に目印があってファイルが無ければ、本当に消えている）
+        has_guard = os.path.exists(guard)
+        empty = True
+        if os.path.exists(path) and os.path.getsize(path) == 0:
+            pass  # 0 byte は「空」。SQLite では開かない（開くだけで、残っている hikae.db-wal を SQLite が消すため）
+        elif os.path.exists(path):
+            conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True,
+                                   timeout=timeout, isolation_level=None)
+            version, items = _layout(conn)
+            empty = version == 0 and not items
+            if not empty:
+                _check_current(conn)
+            conn.close()
+            conn = None
+        elif has_guard:
+            raise ProtectionUnknown("控えのファイルが無い（目印はある）")
+        if empty and has_guard:
+            raise ProtectionUnknown("控えのファイルが空になっている（目印はある）")
         conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None)
-        version, items = _layout(conn)
-        if version == 0 and not items:  # 中身が空
-            if has_guard or os.path.exists(guard):
-                raise ProtectionUnknown("控えのファイルが空になっている（目印はある）")
-            conn.execute("PRAGMA journal_mode=WAL")
+        if empty:
             conn.execute("BEGIN IMMEDIATE")
-            try:  # 書き込みの番を取ってから確かめ直す（別の process が先に作っていたら何もしない）
+            try:  # 書き込みの番を取ってから確かめ直す（別の process が先に作り終えていたら、作らずにそれを使う）
                 version, items = _layout(conn)
                 if version == 0 and not items:
+                    if os.path.exists(guard):
+                        raise ProtectionUnknown("控えのファイルが空になっている（目印はある）")
                     for statement in _SCHEMA.split(";"):
                         if statement.strip():
                             conn.execute(statement)
@@ -594,14 +628,7 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-            version, items = _layout(conn)
-        if version != SCHEMA_VERSION or not _TABLES <= items:
-            raise ProtectionUnknown(f"控えのファイルが今の版の形ではない（版の番号 {version}）")
-        check = conn.execute("PRAGMA quick_check(1)").fetchone()
-        if not check or check[0] != "ok":
-            raise ProtectionUnknown("控えのファイルの中身が壊れている")
-        conn.execute("SELECT count(*) FROM taint").fetchone()
-        conn.execute("SELECT count(*) FROM hikae").fetchone()
+        _check_current(conn)  # 読み取り専用で調べた後に入れ替わっていないか
         conn.execute("PRAGMA journal_mode=WAL")
         if not os.path.exists(guard):  # 正しい形で作り終えた後に書く。書けなければ使わない
             with open(guard, "w", encoding="utf-8") as f:
@@ -609,11 +636,7 @@ def open_db(path: str, timeout: float = 5) -> sqlite3.Connection:
                         "hikae.db だけを消さないこと（仕様 F3）。\n")
         return conn
     except BaseException as e:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        _close(conn)
         if isinstance(e, sqlite3.DatabaseError) and _is_broken(e):
             raise ProtectionUnknown("控えのファイルが壊れている") from e
         raise

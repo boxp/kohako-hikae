@@ -146,6 +146,75 @@ class OpenTable(unittest.TestCase):
                     self.assertEqual(after.get("hikae.db" + GUARD), before.get("hikae.db" + GUARD))
                     self.assertEqual([n for n in after if n not in before and not n.endswith(("-wal", "-shm"))], [])
 
+    def hot_copy(self, d, change=None):
+        """process が止まった時の形: 印が hikae.db-wal にだけある保存場所の写し。"""
+        import shutil
+        src = os.path.join(d, "src")
+        os.mkdir(src)
+        path = os.path.join(src, "hikae.db")
+        store = core.Store(core.open_db(path), CFG)
+        store.conn.execute("PRAGMA wal_autocheckpoint=0")
+        store.scan("s1", [CALLS, FULL, OTHER])
+        if change:
+            store.conn.execute(change)
+        dst = os.path.join(d, "dst")
+        shutil.copytree(src, dst)
+        store.conn.close()
+        self.assertGreater(os.path.getsize(os.path.join(dst, "hikae.db-wal")), 0)
+        return dst, os.path.join(dst, "hikae.db")
+
+    def test_refusing_does_not_write_or_remove_the_wal(self):
+        def zero(path):
+            open(path, "wb").close()
+
+        def junk(path):
+            with open(path, "wb") as f:
+                f.write(b"this is not a database" * 100)
+        for label, change, after_copy in (("版の番号が違う", "PRAGMA user_version=2", None),
+                                          ("空のファイル", None, zero), ("でたらめな byte", None, junk)):
+            with self.subTest(damage=label), tempfile.TemporaryDirectory() as d:
+                dst, path = self.hot_copy(d, change)
+                if after_copy:
+                    after_copy(path)
+                before = snapshot(dst)
+                for _ in range(3):
+                    with self.assertRaises(core.ProtectionUnknown):
+                        core.open_db(path)
+                after = snapshot(dst)
+                for name in ("hikae.db", "hikae.db-wal", "hikae.db" + GUARD):
+                    self.assertEqual(after.get(name), before.get(name), name)
+
+    def test_marks_that_are_only_in_the_wal_are_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            _dst, path = self.hot_copy(d)
+            store = core.Store(core.open_db(path), CFG)
+            self.assertIn("t1aaaaaaaaaaa", store.marks())
+            store.conn.close()
+
+    def test_another_process_finishing_the_first_creation_is_not_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hikae.db")
+            real = os.path.getsize
+            state = {"first": True}
+
+            def getsize(p):
+                out = real(p)
+                if p == path and state["first"]:  # こちらが「空」と読んだ直後に、別の process が作り終えて印を付ける
+                    state["first"] = False
+                    other = core.Store(core.open_db(path), CFG)
+                    other.scan("s1", [CALLS, FULL])
+                    other.conn.close()
+                return out
+            open(path, "wb").close()
+            os.path.getsize = getsize
+            try:
+                store = core.Store(core.open_db(path), CFG)
+            finally:
+                os.path.getsize = real
+            self.assertFalse(state["first"])
+            self.assertIn("t1aaaaaaaaaaa", store.marks())
+            store.conn.close()
+
     def test_old_layout_without_version_number_is_unknown(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "hikae.db")
