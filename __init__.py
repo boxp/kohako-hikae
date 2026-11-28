@@ -60,7 +60,8 @@ def _read_rows(session_id: str, *, limit: Optional[int] = None) -> list:
         if limit is None:
             request = TranscriptRead(view=TranscriptView.ALL, include_lineage=True)
         else:
-            request = TranscriptRead(view=TranscriptView.ALL, limit=limit, latest=True)
+            # 規則 S4: 末尾も、圧縮で会話の ID が替わる前の分まで続けて読む（recall と同じ読み方）
+            request = TranscriptRead(view=TranscriptView.ALL, limit=limit, latest=True, include_lineage=True)
         return list(reader.messages.read_transcript(session_id, request))
 
 
@@ -83,20 +84,25 @@ def _lines_for_recall(session_id: str, cfg: Optional[core.Config] = None, marks:
         uid = r.message_uid
         if not uid:
             continue
+        names: list = []
         try:
-            skip = core.not_a_message(r.role, r.content, r.compressed_summary)
+            # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（控えの側と同じ決め方）
+            if core.not_a_message(r.role, r.content, r.compressed_summary):
+                continue
+            text = core.flatten(r.role, r.content)
+            context = core.context_of(r, calls)
+            found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
+            if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
+                found = found + [core.ORPHAN]
+            if r.role == "tool":
+                names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
+                if core.is_recall_result(r, calls):  # 控えの側と同じ見分け方（規則 S8）
+                    from_recall.add(uid)
         except Exception:
-            skip = True
-        if skip:  # 規則 E7: 要約の版・ほかの役割の版は読まない（控えの側と同じ決め方）
-            continue
-        text = core.flatten(r.role, r.content)
-        context = core.context_of(r, calls)
-        found = core.secret_words_of(r.content, cfg, core.own_context(r) if context is None else context, context_cache)
-        if context is None:  # 呼び出しを確かめられない道具の結果（規則 E5a の 5）
-            found = found + [core.ORPHAN]
+            # 規則 S8: 読む途中のどこで失敗しても、その版を読み飛ばさない。その発言は「最後まで読めない形」として伏せる
+            text, found = "", [core.UNREADABLE]
         secret.setdefault(uid, list(marks.get(core.clean_text(str(uid)), ())))
-        if r.role == "tool":  # 規則 R1: どれか 1 つの版が recall の結果なら、その発言は recall の過去の結果
-            names = [r.tool_name] + core.call_names(calls.get(getattr(r, "tool_call_id", None) or ""))
+        if names:  # 規則 R1: どれか 1 つの版が recall の結果なら、その発言は recall の過去の結果
             if any(core.is_recall_name(n) for n in names):
                 from_recall.add(uid)
             tool_names.setdefault(uid, next((n for n in names if isinstance(n, str) and n), ""))
@@ -138,13 +144,13 @@ def register(ctx: Any) -> None:
         try:
             if not session_id:
                 return
+            # 規則 S4・S8: 先に保管の末尾を読む（ターンの途中の圧縮で履歴から外れた発言も拾うため）。
+            # 読めなかった回は、履歴からも取らない（例外で下の except へ。その回を丸ごと見送る）
+            tail = _rows_as_history(_read_rows(session_id, limit=cfg.scan_tail))
             with _open_store(cfg) as store:
                 conv = store.conversation_of(session_id)
                 store.scan(conv, conversation_history or [])
-                try:  # ターンの途中の圧縮で履歴から外れた発言も、保管から拾う
-                    store.scan(conv, _rows_as_history(_read_rows(session_id, limit=cfg.scan_tail)))
-                except Exception:
-                    logger.debug("kohako-hikae: store tail scan skipped", exc_info=True)
+                store.scan(conv, tail)
         except core.ProtectionUnknown as e:  # 規則 F3: 取らない・添えない
             logger.warning("kohako-hikae: post_llm_call skipped (秘密の印を確かめられない: %s)", e)
         except Exception:
@@ -170,6 +176,20 @@ def register(ctx: Any) -> None:
             with _open_store(cfg) as store:
                 conv = store.conversation_of(session_id)
                 store.scan(conv, conversation_history or [])
+                if not store.counters(conv)[2]:
+                    return None  # 規則 M3。この後に別の process が印を付けても、この回は添えない（確かめずに添える道を作らない）
+                # 規則 S8（添える前の確かめ）: 圧縮の印がある時は、保管の末尾も調べてから添える。
+                # 読めない・0 行なら添えず、印は残す（次のターンの開始でもう一度）
+                try:
+                    tail = _rows_as_history(_read_rows(session_id, limit=cfg.scan_tail))
+                    if not tail:
+                        raise LookupError("保管の末尾が 0 行")
+                    store.scan(conv, tail)
+                except core.ProtectionUnknown:
+                    raise
+                except Exception:
+                    logger.warning("kohako-hikae: pre_llm_call attaches nothing (保管の末尾を確かめられない)", exc_info=True)
+                    return None
                 text = store.take_injection(conv)
             return {"context": text} if text else None
         except core.ProtectionUnknown as e:  # 規則 F3: 取らない・添えない

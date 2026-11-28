@@ -394,9 +394,17 @@ def call_index(messages: Iterable) -> dict:
                 cid = _field(c, key)
                 if isinstance(cid, str) and cid:
                     found = calls.setdefault(cid, [])
-                    if not any(c is x or c == x for x in found):  # 同じ発言の別の版にある同じ呼び出しは 1 つに数える
+                    if not any(_same_call(c, x) for x in found):  # 同じ発言の別の版にある同じ呼び出しは 1 つに数える
                         found.append(c)
     return calls
+
+
+def _same_call(a: Any, b: Any) -> bool:
+    """規則 S8: 同じ呼び出しかどうか。比べる途中で失敗する形は「別の呼び出し」（両方を語の検査に入れる）。"""
+    try:
+        return a is b or bool(a == b)
+    except Exception:
+        return False
 
 
 def call_names(found: Iterable) -> list:
@@ -424,6 +432,14 @@ def call_names(found: Iterable) -> list:
 def is_recall_name(name: Any) -> bool:
     """規則 R1: recall 自身の名前か（英字の大小・全角半角・目に見えない字は区別しない）。"""
     return isinstance(name, str) and _norm(name).strip() == "recall"
+
+
+def is_recall_result(m: Any, calls: dict) -> bool:
+    """規則 R1・S8: この道具の結果は、recall 自身の過去の結果か（道具の名前か、その結果を生んだ呼び出しの名前で見分ける）。
+    控えの側（取らない）と recall の側（探さない・開かない）で同じ見分け方をする。"""
+    cid = _field(m, "tool_call_id")
+    names = [_field(m, "tool_name"), _field(m, "name")] + call_names(calls.get(cid) if isinstance(cid, str) and cid else ())
+    return any(is_recall_name(n) for n in names)
 
 
 def own_context(m: Any) -> tuple:
@@ -708,6 +724,14 @@ def _finite_ts(ts: Any) -> Optional[float]:
     return t if math.isfinite(t) else None
 
 
+def _safe_ts(m: Any) -> Optional[float]:
+    """読めなかった発言の時刻（印の時刻に使うだけ）。取れなければ時刻なし。"""
+    try:
+        return _finite_ts(_field(m, "timestamp"))
+    except Exception:
+        return None
+
+
 class _Rev:
     """文字の順を逆にして比べるための包み（min で「大きい方」を選ぶ）。"""
     __slots__ = ("s",)
@@ -751,30 +775,21 @@ class Store:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             for m in (history or [])[-self.cfg.scan_tail:]:
-                if not isinstance(m, dict):
+                uid = _field(m, "message_uid")
+                if not uid:  # 規則 E7: ID の無い発言は、どの記録とも結び付かない
                     continue
-                uid = m.get("message_uid")
-                role = m.get("role")
-                if not uid:
-                    continue
-                content = m.get("content")
                 uid = clean_text(str(uid))
-                t = _finite_ts(m.get("timestamp"))
-                try:
-                    skip = not_a_message(role, content, m.get("_compressed_summary"))
-                except Exception:
-                    skip = True
-                if skip:  # 規則 E7: 要約の版・ほかの役割の版は読まない（recall と同じ決め方）
-                    continue
                 # 規則 S7: 1 件の発言の失敗を、同じ回のほかの発言の記録と印へ広げない
+                # 規則 S8: 版を読む途中のどこで失敗しても、読み飛ばさない。ここから下に「失敗したら continue」を置かないこと
                 self.conn.execute("SAVEPOINT one_message")
                 try:
-                    n += self._scan_one(conversation_id, m, uid, role, content, t, now, calls)
+                    n += self._scan_one(conversation_id, m, uid, now, calls)
                 except sqlite3.Error:
                     raise  # 控えのファイルの側の失敗（ロックなど）は、この回を丸ごと見送る（規則 F1）
                 except Exception:
                     self.conn.execute("ROLLBACK TO one_message")
-                    self._taint(conversation_id, uid, [UNREADABLE], t, now)  # 読めなかった発言は、秘密と同じに扱う
+                    # 読めなかった版（読む版かどうかの判定の失敗も含む）は、秘密と同じに扱う: 印を付け、前の版から取った値を消す
+                    self._taint(conversation_id, uid, [UNREADABLE], _safe_ts(m), now)
                     n += 1
                 self.conn.execute("RELEASE one_message")
             if n:
@@ -806,7 +821,14 @@ class Store:
         except sqlite3.Error:
             return False
 
-    def _scan_one(self, conv: str, m: dict, uid: str, role: str, content: Any, t: Optional[float], now: float, calls: dict) -> int:
+    def _scan_one(self, conv: str, m: Any, uid: str, now: float, calls: dict) -> int:
+        """1 つの版を読む。例外は呼んだ側（scan）が「読めない形」の印に変える（規則 S8）。ここで握りつぶさない。"""
+        if not isinstance(m, dict):
+            raise TypeError("辞書の形でない発言")
+        role, content = m.get("role"), m.get("content")
+        if not_a_message(role, content, m.get("_compressed_summary")):
+            return 0  # 規則 E7: 「読まない版だ」と判定できた版（要約の版・ほかの役割の版）だけを読み飛ばす（recall と同じ決め方）
+        t = _finite_ts(m.get("timestamp"))
         context = context_of(m, calls)
         found = extract(role, content, self.cfg, own_context(m) if context is None else context, getattr(self, "_context_cache", None))
         words = [o.label for o in found if o.kind == "秘密"]
@@ -815,6 +837,8 @@ class Store:
             return len(words)
         if context is None:  # 規則 E5a の 5: 呼び出しを確かめられない道具の結果からは取らない
             return 0
+        if role == "tool" and is_recall_result(m, calls):
+            return 0  # 規則 S8: recall 自身の過去の結果（ほかの発言の原文の写し）からは取らない
         if self.conn.execute("SELECT 1 FROM taint WHERE uid=? LIMIT 1", (uid,)).fetchone():
             return 0  # 規則 S6: 印の付いた発言からは、どの版を読んでも取らない
         for o in found:
