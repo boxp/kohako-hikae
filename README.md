@@ -1,6 +1,6 @@
 # kohako-hikae（控えと戻り道）
 
-コハコ（Hermes）向けの小さな plugin の**隔離試作**（BOXP-727）。非公開。**本番には入っていない。**
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) 向けの小さな plugin。作者の家の agent「コハコ」のために作った（隔離の試作 BOXP-727、本人だけが使う本番への導入 BOXP-786）。ライセンスは MIT（`LICENSE`）。
 
 Hermes 標準の圧縮（要約）は置き換えない。その上に次の 2 つだけを足す。
 
@@ -22,14 +22,18 @@ Hermes 標準の圧縮（要約）は置き換えない。その上に次の 2 �
 
 秘密の印を付けて消した値は、控えのファイルの byte としても残さない（仕様 S6b）: WAL を使わない（`hikae.db-wal` を作らない）、消した中身を 0 で上書きする（SQLite の secure_delete）、新しい印を付けたらファイルを生きている行だけで作り直す（VACUUM。できなかった時は次に開いた時にもう一度）。WAL の形になっているファイルと、前の版（版の番号 3 まで）のファイルは使わずに止まる。届かないもの: ファイルシステムより下に残るもの（消された `hikae.db-journal` の disk の場所、SSD、スナップショット、バックアップ）、process が途中で止まってから次に開くまでの `hikae.db-journal`、印が付く前に写されたファイル。原文そのものは Hermes の標準の保管（`state.db`）に残る（plugin は読むだけ）。
 
-- 決まり（現行仕様）: Obsidian vault `Projects/kohako-hikae/spec.md`
-- 試作の結果と採否: Obsidian vault `Projects/kohako-hikae/trial-report.md`
-- 設計の根拠: Obsidian vault `Projects/kohako-context-engine-design/design.md`
+決まり（仕様）・試作の結果・設計の根拠は、作者の手元の note（`Projects/kohako-hikae/spec.md` ほか。公開していない）にある。この README とテスト・模型が、公開している範囲での説明。「仕様 S6b」のような番号は、その note の規則の番号。
 
-## 置き方（隔離の試行用）
+## 置き方
+
+版（Release）の tar を開いて置く。中身は本体 3 ファイルと `LICENSE`。
 
 ```sh
-cp -r . "$HERMES_HOME/plugins/kohako-hikae"
+V=0.1.0
+curl -fsSLO "https://github.com/boxp/kohako-hikae/releases/download/v$V/kohako-hikae-$V.tar.gz"
+curl -fsSLO "https://github.com/boxp/kohako-hikae/releases/download/v$V/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "kohako-hikae-$V.tar.gz" -C "$HERMES_HOME/plugins"
 ```
 
 ```yaml
@@ -68,9 +72,24 @@ plugins:
 | `tests/test_fail_closed.py` | 仕様 S8: 版を読む途中の各段をわざと失敗させても、印が付き前の版の値が消えること（控えの側・`recall` の側）。添える前に保管の末尾を調べ、読めなければ添えないこと。`recall` の過去の結果から取らないこと |
 | `tests/test_no_exclusion.py` | 塊の文字列を含む発言を扱わないこと・語の書き方（対・byte の並び・見えない字）・出口の確認・添える文に語が無いこと、`recall` が印を見ること、過去の結果を開かないこと。秘密の語を含む発言に何を混ぜても値が 0 件になる生成テスト 1 本 |
 | `tests/test_replay.py` | 模型の手順を実装に流して比べる |
+| `tests/test_release.py` | 版のファイル（tag と `version` の一致、tar の中身 4 ファイル、同じ byte、`SHA256SUMS`） |
+| `scripts/release.sh` | 版のファイルを作る |
 | `trial/` | 隔離の試行に使った台本（模擬の会話サーバー、合成の会話、集計） |
 
 使う Hermes の口は公開されたものだけ: `post_llm_call`・`post_compaction`・`pre_llm_call`、`ctx.register_tool`、`plugins.plugin_storage.plugin_data_dir`、`persistence_assembly.open_persistence_reader`、`ctx.redact_text`、`ctx.get_config`。
+
+## 版の出し方と届け方
+
+- 正本はこのリポジトリの `main` と tag だけ。本体（`plugin.yaml`・`__init__.py`・`core.py`）を直すのはここだけ。
+- 版は tag `vX.Y.Z`。`X.Y.Z` は `plugin.yaml` の `version` と同じにする（食い違うと失敗する）。tag は `main` に入った commit にだけ付け、出した tag は動かさない・消さない（直す時は次の版）。
+- tag を push すると `.github/workflows/release.yml` がテストを通してから `scripts/release.sh` で `kohako-hikae-X.Y.Z.tar.gz` と `SHA256SUMS`（tar と本体 3 ファイルの sha256）を作り、Release に付ける。同じ commit からは同じ byte の tar ができる。
+- 作者の本番（`boxp/lolice` の `argoproj/hermes-agent/plugins/kohako-hikae/`）は、版の本体 3 ファイルの写しと、その版（tag・commit・sha256）を書いた `SOURCE.json` を持つ。lolice の CI が、写しがこのリポジトリのその commit と byte まで同じことを確かめる。前の版へ戻す時は、lolice で版を上げた PR を revert する。
+
+```sh
+bash scripts/release.sh v0.1.0 dist   # 手元で同じものを作る
+```
+
+実際の会話・鍵・本番の設定は、このリポジトリに入れない（テストと試行の台本の会話はすべて合成）。PR と `main` への push のたびに gitleaks で鍵の形の値を探す。
 
 ## テスト
 
@@ -123,3 +142,7 @@ lean --run Hikae.lean 5 | gzip -9 -n > hikae-traces.txt.gz
 「原文は消さない」「要約から原文へ必ず戻れる」「名前・数・ID は正確に写す」「大きさは byte で測る」という考え方は、
 Victor Taelin の文書「UniiChat: one chat that never ends」（gist `91837951a5ce5b38f341ec1ba1df6449`、版 3c190e0）から借りた。
 文面とコードは写していない（この plugin は要約をしないので、仕様の指示文を使う場面が無い）。
+
+## ライセンス
+
+MIT（`LICENSE`）。ほかの人のコードの写しは無い。動かすのに要るのは Python の標準の部品と Hermes Agent（MIT）だけ。

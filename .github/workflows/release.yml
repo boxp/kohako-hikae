@@ -1,0 +1,39 @@
+name: release
+# 仕様「公開と配布」P2〜P4: tag vX.Y.Z を push すると、テストが通った時だけ Release を作る。
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: tag は main に入った commit だけ（P2）
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: 仕様の例と、模型の手順との照合（P3）
+        run: python -m unittest discover -s tests -v
+      - name: 版のファイルを作る（tag と plugin.yaml の version が食い違えば失敗。P2）
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash scripts/release.sh "$TAG" dist
+      - name: Release を作る（同じ tag の Release があれば失敗。P4）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
+            --notes "本体 3 ファイル（plugin.yaml・__init__.py・core.py）と LICENSE。commit $GITHUB_SHA。sha256 は SHA256SUMS。"
