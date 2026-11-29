@@ -6,6 +6,7 @@ on:
     branches: [main]
 permissions:
   contents: read
+  pull-requests: read # PR の commit の一覧を読む（非公開の間はこれが無いと読めない）
 jobs:
   gitleaks:
     runs-on: ubuntu-latest
