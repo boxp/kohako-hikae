@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":timezone(Asia/Tokyo)",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "minimumReleaseAge": "3 days",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "automerge": true,
+  "platformAutomerge": true,
+  "major": {
+    "automerge": false
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "模型（Lean）の toolchain。CI は Lean を動かさないので、更新は手で証明を確かめてから入れる",
+      "managerFilePatterns": [
+        "/^model/lean-toolchain$/"
+      ],
+      "matchStrings": [
+        "^leanprover/lean4:(?<currentValue>v\\S+)"
+      ],
+      "depNameTemplate": "leanprover/lean4",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Lean の更新は CI で確かめられない（証明の再確認が要る）ので自動 merge しない",
+      "matchFileNames": [
+        "model/lean-toolchain"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "テストに使う Python の版は、Hermes Agent が動く版に合わせて人が決める",
+      "matchDepNames": [
+        "python"
+      ],
+      "automerge": false
+    }
+  ]
+}
