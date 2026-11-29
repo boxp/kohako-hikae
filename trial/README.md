@@ -2,7 +2,7 @@
 
 Hermes の版を上げる前の回帰試験にも使える。**本番・共有の設定と保管には触れない**（すべて、台本の 1 つ上のディレクトリ `T` の中だけを使う）。
 会話本体のモデルは手元の模擬サーバー（`mock2.bb`、利用枠の消費 0）。使用量は「送った byte ÷ 3」を token として数える。
-台本の元は BOXP-706 の試行（vault `Projects/kohako-opus-migration/evidence/`）。
+台本の元は BOXP-706 の試行。
 
 ## 準備
 
@@ -34,6 +34,6 @@ export HERMES_BIN="$T/venv-v0.23.3/bin/hermes" PYBIN="$T/venv-v0.23.3/bin/python
 
 実モデルを呼ぶ台本（`run-stageB.sh`・`run-real-short.sh`・`run-asks.sh`）は利用枠を使う。回帰試験だけなら `run-procarm.sh` と `run-resident.sh`（どちらも枠 0）で足りる。
 
-BOXP-727 の試行の結果は、Obsidian vault の `Projects/kohako-hikae/trial-report.md` と `Projects/kohako-hikae/evidence/`。
+BOXP-727 の試行の結果は、作者の手元の note（公開していない）にある。
 
 `trial-local-key-…` と `dummy-local` は、手元の模擬サーバーと隔離した gateway の間だけで使う固定の文字列で、秘密ではない。

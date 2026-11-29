@@ -1,0 +1,7 @@
+# 既定の規則をそのまま使う。外すのは、試行の台本（trial/）が手元の模擬サーバーにだけ使う固定の文字列 1 つ。
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "trial/ の模擬サーバー用の固定の文字列（秘密ではない。trial/README.md）"
+regexes = ['''trial-local-key-0123456789abcdef''']
