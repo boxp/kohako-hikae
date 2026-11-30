@@ -37,11 +37,17 @@
       "automerge": false
     },
     {
-      "description": "テストに使う Python の版は、Hermes Agent が動く版に合わせて人が決める",
+      "description": "テストと版の確認の Python（.python-version）は CPython の新着ではなく、本番の Hermes の gateway が使う系列に合わせる。追うのは scripts/hermes-python-sync.sh（BOXP-841）",
+      "matchManagers": [
+        "pyenv"
+      ],
+      "matchFileNames": [
+        ".python-version"
+      ],
       "matchDepNames": [
         "python"
       ],
-      "automerge": false
+      "enabled": false
     }
   ]
 }

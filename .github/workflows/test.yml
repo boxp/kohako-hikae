@@ -3,6 +3,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # 同期 PR（GITHUB_TOKEN の push では pull_request が走らない）の必須検査を動かす。BOXP-841
 permissions:
   contents: read
 jobs:
@@ -15,6 +16,6 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version-file: .python-version # 本番の Hermes の gateway と同じ系列（BOXP-841。scripts/hermes-python-sync.sh が追う）
       - name: 仕様の例と、模型の手順との照合
         run: python -m unittest discover -s tests -v

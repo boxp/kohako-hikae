@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # 同期 PR（GITHUB_TOKEN の push では pull_request が走らない）の必須検査を動かす。BOXP-841
 permissions:
   contents: read
   pull-requests: read # PR の commit の一覧を読む（非公開の間はこれが無いと読めない）

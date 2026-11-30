@@ -1,0 +1,41 @@
+name: hermes-python-sync
+# BOXP-841: テストと版の確認の Python（.python-version）を、本番の Hermes の gateway が使う系列に合わせる。
+# 配備済みの image（lolice main の書き戻し）を取り寄せ、ネットワークを切って gateway の Python を動かして測る。
+# 系列が変わった時だけ branch hermes-python-sync の PR を 1 件作るか更新する。自動 merge はしない。
+# 決まりは scripts/hermes-python-sync.sh の先頭と、vault の Projects/kohako-hikae/ci-python-sync.md。
+on:
+  schedule:
+    - cron: "17 21 * * *" # 毎日 06:17 JST（lolice の image updater の書き戻しの後を拾う）
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: dry-run は測って判断を出すだけ。apply は branch と PR を書く
+        type: choice
+        options: [dry-run, apply]
+        default: dry-run
+permissions:
+  contents: read
+concurrency:
+  group: hermes-python-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # 同期の branch を push する（.python-version だけ。workflow のファイルは書けない）
+      pull-requests: write # 同期 PR を 1 件作る・更新する・閉じる
+      actions: write # 同期 PR の commit で test と gitleaks を動かす
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 測って、系列が変わった時だけ PR を作る
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'apply' || inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: bash scripts/hermes-python-sync.sh run
