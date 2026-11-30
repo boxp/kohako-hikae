@@ -21,6 +21,20 @@ SERIES_RE='^3\.(0|[1-9][0-9]*)$'
 
 fail() { echo "hermes-python-sync: $*" >&2; exit 1; }
 
+# Y8: 同期 PR の head の commit に test・gitleaks の実行が無い時だけ起動する（GITHUB_TOKEN の push・PR では
+# pull_request の workflow が走らないため）。起動の失敗は job の失敗にし、次の実行が同じ確認からやり直す。
+ensure_checks() {
+  local repo=$1 sha=$2 wf n
+  for wf in test.yml gitleaks.yml; do
+    n=$(gh run list --repo "$repo" --workflow "$wf" --commit "$sha" --limit 1 --json databaseId --jq length) \
+      || fail "$wf の実行を読めない（$sha）"
+    [[ "$n" =~ ^[0-9]+$ ]] || fail "$wf の実行の数の形が違う: '$n'"
+    if [ "$n" = 0 ]; then
+      gh workflow run "$wf" --repo "$repo" --ref "$BRANCH" || fail "$wf を起動できない（$sha）。次の実行でやり直す"
+    fi
+  done
+}
+
 decide() {
   local d=${1-} m=${2-} s=${3-}
   [[ "$d" =~ $SERIES_RE ]] || fail "実測の系列が決まらない: '$d'"
@@ -109,7 +123,10 @@ run() {
 EOF
 )
   case "$action" in
-    noop) return 0 ;;
+    noop)
+      # 同じ出来事のやり直し: 前回の検査の起動が失敗していたら、ここで起動し直す（Y8）。
+      [ -z "$number" ] || ensure_checks "$repo" "$(git rev-parse "origin/$BRANCH")"
+      return 0 ;;
     close)
       gh pr close "$number" --repo "$repo" --delete-branch \
         --comment "本番の gateway の Python（$version、$digest）が main の .python-version（$main_series）と同じ系列に戻ったので閉じます。"
@@ -129,9 +146,7 @@ EOF
   else
     gh pr edit "$number" --repo "$repo" --title "$title" --body "$body"
   fi
-  # GITHUB_TOKEN の push・PR では pull_request の workflow が走らないので、必須の検査を同じ commit で動かす。
-  gh workflow run test.yml --repo "$repo" --ref "$BRANCH"
-  gh workflow run gitleaks.yml --repo "$repo" --ref "$BRANCH"
+  ensure_checks "$repo" "$(git rev-parse HEAD)"
 }
 
 cmd=${1-}

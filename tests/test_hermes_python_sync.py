@@ -49,14 +49,17 @@ esac
 echo "fake docker: unexpected $*" >&2; exit 9
 """
 
-# 偽の gh: 開いている同期 PR は FAKE_PRS（JSON）。書き込みの呼び出しは FAKE_LOG に残す。
+# 偽の gh: 開いている同期 PR は FAKE_PRS（JSON）。head の commit に実行が有る workflow は FAKE_RUNS（空白区切り）。書き込みの呼び出しは FAKE_LOG に残す。
 FAKE_GH = r"""#!/usr/bin/env bash
 args="$*"; printf 'gh %s\n' "${args//$'\n'/ }" >> "$FAKE_LOG"
 case "$1 $2" in
   "pr list") printf '%s\n' "${FAKE_PRS:-[]}"; exit 0 ;;
   "pr create") [ "${FAKE_CREATE_REFUSED-}" = 1 ] && { echo "GitHub Actions is not permitted to create or approve pull requests" >&2; exit 1; }
                echo "https://github.com/boxp/kohako-hikae/pull/99"; exit 0 ;;
-  "pr edit"|"pr close"|"workflow run") exit 0 ;;
+  "pr edit"|"pr close") exit 0 ;;
+  "workflow run") [ "${FAKE_DISPATCH_FAIL-}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }; exit 0 ;;
+  "run list") wf=""; while [ $# -gt 0 ]; do [ "$1" = --workflow ] && wf=$2; shift; done
+              case " ${FAKE_RUNS-} " in *" $wf "*) echo 1 ;; *) echo 0 ;; esac; exit 0 ;;
 esac
 echo "fake gh: unexpected $*" >&2; exit 9
 """
@@ -252,10 +255,67 @@ class Run(Base):
     def test_retry_of_the_same_event_does_not_add_a_pr(self):
         self.push_sync_branch("3.15")
         prs = json.dumps([{"number": 99, "headRefName": self.BRANCH}])
-        r = self.run_sync(FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"), FAKE_PRS=prs)
+        r = self.run_sync(FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"), FAKE_PRS=prs,
+                          FAKE_RUNS="test.yml gitleaks.yml")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("action=noop", r.stdout)
         self.assertEqual(self.calls("gh pr create") + self.calls("gh pr edit"), [])
+        self.assertEqual(self.calls("gh workflow run"), [])  # Y8: 検査が既に有れば起動しない
+
+    def test_failed_dispatch_is_retried_on_the_next_run(self):
+        """Y8: 作成の直後に検査の起動が失敗しても、次の実行（D=S で何もしない）が起動し直す。"""
+        new = dict(FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"))
+        r = self.run_sync(FAKE_DISPATCH_FAIL="1", **new)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("action=create", r.stdout)
+        self.assertEqual(len(self.calls("gh pr create")), 1)
+        head = git(self.origin, "rev-parse", self.BRANCH).strip()
+
+        self.log.write_text("")
+        prs = json.dumps([{"number": 99, "headRefName": self.BRANCH}])
+        r = self.run_sync(FAKE_PRS=prs, **new)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("action=noop", r.stdout)
+        self.assertEqual(self.calls("gh pr create") + self.calls("gh pr edit"), [])
+        self.assertEqual(git(self.origin, "rev-parse", self.BRANCH).strip(), head)  # branch は書き換えない
+        lists = self.calls("gh run list")
+        self.assertEqual(len(lists), 2)
+        for c in lists:
+            self.assertIn(f"--commit {head}", c)
+        dispatches = self.calls("gh workflow run")
+        self.assertEqual(sorted(c.split()[3] for c in dispatches), ["gitleaks.yml", "test.yml"])
+        for c in dispatches:
+            self.assertIn(f"--ref {self.BRANCH}", c)
+
+        self.log.write_text("")
+        r = self.run_sync(FAKE_PRS=prs, FAKE_RUNS="test.yml gitleaks.yml", **new)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("gh workflow run"), [])
+
+    def test_only_missing_checks_are_started(self):
+        self.push_sync_branch("3.15")
+        prs = json.dumps([{"number": 99, "headRefName": self.BRANCH}])
+        r = self.run_sync(FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"), FAKE_PRS=prs,
+                          FAKE_RUNS="test.yml")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c.split()[3] for c in self.calls("gh workflow run")], ["gitleaks.yml"])
+
+    def test_failed_dispatch_on_retry_fails_the_job(self):
+        self.push_sync_branch("3.15")
+        prs = json.dumps([{"number": 99, "headRefName": self.BRANCH}])
+        r = self.run_sync(FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"), FAKE_PRS=prs,
+                          FAKE_DISPATCH_FAIL="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("action=noop", r.stdout)
+        self.assertEqual(self.calls("gh pr create") + self.calls("gh pr edit") + self.calls("gh pr close"), [])
+
+    def test_dry_run_does_not_start_checks(self):
+        self.push_sync_branch("3.15")
+        prs = json.dumps([{"number": 99, "headRefName": self.BRANCH}])
+        r = self.run_sync(mode="dry-run", FAKE_PY_OUT="3.15.2", FAKE_LAUNCHER=LAUNCHER.format(series="3.15"),
+                          FAKE_PRS=prs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("gh workflow"), [])
 
     def test_newer_series_updates_the_same_pr(self):
         self.push_sync_branch("3.15")
