@@ -218,7 +218,7 @@ class Run(Base):
     def push_sync_branch(self, series):
         git(self.work, "checkout", "-q", "-B", self.BRANCH, "origin/main")
         (self.work / ".python-version").write_text(series + "\n")
-        git(self.work, "commit", "-q", "-am", "sync")
+        git(self.work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-am", "sync")
         git(self.work, "push", "-q", "-f", "origin", self.BRANCH)
         git(self.work, "checkout", "-q", "main")
 
