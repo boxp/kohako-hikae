@@ -1,7 +1,9 @@
 # 既定の規則をそのまま使う。外すのは、試行の台本（trial/）が手元の模擬サーバーにだけ使う固定の文字列 1 つ。
+# [allowlist]（単数）で書く: gitleaks-action が入れる 8.24.3 は [[allowlists]]（複数）を読まず、
+# 履歴全体を見る workflow_dispatch の実行（同期 PR の検査、BOXP-841）で落ちたため（BOXP-848）。
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "trial/ の模擬サーバー用の固定の文字列（秘密ではない。trial/README.md）"
 regexes = ['''trial-local-key-0123456789abcdef''']
